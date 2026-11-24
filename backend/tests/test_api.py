@@ -1,0 +1,2215 @@
+import hashlib
+import json
+import os
+from datetime import datetime, timedelta, timezone
+import pytest
+import httpx
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.database import get_db
+from app.main import app
+from app.models.restaurant import Base, Campaign, GeneratedImage, Restaurant, SocialConnection, SocialPost
+from app.api import social as social_api
+from app.api import ai as ai_api
+from app.api import uploads as uploads_api
+from app.models.user import User, UserSession
+from app.auth import SESSION_COOKIE, cookie_settings, hash_password, needs_password_rehash
+from app.security import auth_rate_limiter
+from app.agents.definitions import AGENT_DEFINITIONS, SPECIALIST_ORDER
+from app.agents.providers import GeminiProvider, GeminiProviderError, MockProvider, OpenAIProvider, OpenAIProviderError, get_provider
+from app.agents.workflow import run_campaign
+from app.agents.workflow import CampaignRunError
+
+engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+@event.listens_for(engine, "connect")
+def enable_test_sqlite_foreign_keys(dbapi_connection, _connection_record):
+    dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
+TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base.metadata.create_all(engine)
+
+def override_db():
+    db = TestingSession()
+    try:
+        yield db
+    finally:
+        db.close()
+
+app.dependency_overrides[get_db] = override_db
+client = TestClient(app, headers={"Origin": "http://localhost:3000"})
+
+def valid_png_bytes():
+    from io import BytesIO
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (1, 1), (120, 80, 40)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+@pytest.fixture(autouse=True)
+def clean_db(monkeypatch, request):
+    # The developer's backend/.env may select OpenAI. Every test defaults to local mock mode;
+    # individual provider tests opt in to mocked OpenAI behavior explicitly.
+    monkeypatch.setenv("AI_PROVIDER", "mock")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("AUTH_COOKIE_SECURE", raising=False)
+    monkeypatch.setenv("FRONTEND_ORIGIN", "http://localhost:3000,http://127.0.0.1:3000")
+    auth_rate_limiter.clear()
+    client.cookies.clear()
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    if not request.node.name.startswith("test_auth_"):
+        response = client.post("/api/v1/auth/register", json={"email": "suite@example.com", "password": "suite-test-password-123"})
+        assert response.status_code == 201
+    yield
+
+def test_health_and_restaurant_crud():
+    assert client.get("/health").json()["status"] == "ok"
+    payload = {"name": "Milda Kitchen", "restaurant_type": "Modern Latvian", "location": "Riga, Latvia", "preferred_language": "Latvian", "social_links": {"instagram": "https://instagram.com/milda"}, "marketing_goals": ["Grow local awareness"]}
+    created = client.post("/api/v1/restaurants", json=payload)
+    assert created.status_code == 201
+    restaurant_id = created.json()["id"]
+    assert client.get(f"/api/v1/restaurants/{restaurant_id}").json()["name"] == "Milda Kitchen"
+    updated = {**payload, "name": "Milda Bistro"}
+    assert client.put(f"/api/v1/restaurants/{restaurant_id}", json=updated).json()["name"] == "Milda Bistro"
+    assert client.delete(f"/api/v1/restaurants/{restaurant_id}").status_code == 204
+    assert client.get(f"/api/v1/restaurants/{restaurant_id}").status_code == 404
+
+
+def test_social_caption_passes_campaign_style_output_schema(monkeypatch):
+    captured = {}
+    class CaptionFake:
+        name, mode = "test", "mock"
+        def generate(self, agent, instructions, context):
+            captured.update(agent=agent, instructions=instructions, context=context)
+            return {"posts": [{"caption": "A grounded caption."}], "hashtags": []}
+    monkeypatch.setattr(social_api, "get_provider", lambda: CaptionFake())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Caption Kitchen", "location": "Riga"}).json()
+    response = client.post("/api/v1/social/generate-caption", json={"restaurant_id": restaurant["id"], "platform": "instagram"})
+    assert response.status_code == 200, response.text
+    assert response.json()["caption"] == "A grounded caption."
+    assert captured["agent"] == "Social Media"
+    assert captured["context"]["agent"]["output_schema"] == AGENT_DEFINITIONS["Social Media"].output_schema
+    assert captured["context"]["agent"]["responsibility"] == AGENT_DEFINITIONS["Social Media"].responsibility
+    assert captured["context"]["campaign"]["objective"] == "Create an organic Instagram post"
+
+
+def test_social_caption_returns_safe_provider_diagnostic(monkeypatch):
+    class FailedCaption:
+        name, mode = "gemini", "live"
+        def generate(self, *_args, **_kwargs):
+            raise GeminiProviderError(category="invalid_model", public_message="The configured Gemini model is unavailable.",
+                status_code=404, error_code="model_not_found", error_type="NOT_FOUND",
+                diagnostic_message="Model was not found.", google_code="404")
+    monkeypatch.setattr(social_api, "get_provider", lambda: FailedCaption())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Caption Kitchen"}).json()
+    response = client.post("/api/v1/social/generate-caption", json={"restaurant_id": restaurant["id"], "platform": "facebook"})
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail["category"] == "invalid_model"
+    assert detail["message"] == "The configured Gemini model is unavailable."
+    assert detail["diagnostic"]["http_status"] == 404
+    assert detail["diagnostic"]["message"] == "Model was not found."
+    assert "API key" not in response.text
+
+
+def test_restaurant_assistant_uses_owned_restaurant_menu_and_mocked_ai(monkeypatch):
+    captured = {}
+    class FakeAI:
+        name, mode = "gemini", "live"
+        def generate_json(self, feature, instructions, context):
+            captured.update(feature=feature, instructions=instructions, context=context)
+            return {"answer": "The mushroom toast is listed under Small plates."}
+    monkeypatch.setattr(ai_api, "get_ai_service", lambda: FakeAI())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Assistant Kitchen", "brand_tone": "Warm"}).json()
+    category = client.post(f"/api/v1/restaurants/{restaurant['id']}/menu/categories", json={"name": "Small plates"}).json()
+    client.post(f"/api/v1/restaurants/{restaurant['id']}/menu/items", json={
+        "category_id": category["id"], "name": "Mushroom toast", "description": "Sourdough and thyme", "price": 14,
+    })
+    response = client.post("/api/v1/ai/assistant", json={"restaurant_id": restaurant["id"], "message": "What is on the small plates menu?"})
+    assert response.status_code == 200, response.text
+    assert response.json()["answer"].startswith("The mushroom toast")
+    assert response.json()["provider"] == "gemini" and response.json()["mode"] == "live"
+    assert captured["feature"] == "Restaurant Assistant"
+    assert captured["context"]["restaurant"]["menu"][0]["name"] == "Mushroom toast"
+    assert "Do not invent menu items" in captured["instructions"]
+
+
+def test_menu_ai_description_requires_restaurant_ownership_and_uses_mocked_response(monkeypatch):
+    class FakeAI:
+        name, mode = "mock", "mock"
+        def generate_json(self, feature, instructions, context):
+            assert feature == "Menu AI"
+            assert context["menu_item"]["known_ingredients"] == "tomato, basil"
+            return {"description": "Fresh tomato and basil, simply prepared."}
+    monkeypatch.setattr(ai_api, "get_ai_service", lambda: FakeAI())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Menu AI Kitchen"}).json()
+    response = client.post(f"/api/v1/restaurants/{restaurant['id']}/menu/generate-description", json={
+        "name": "Tomato toast", "category": "Small plates", "ingredients": "tomato, basil",
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["description"].startswith("Fresh tomato")
+    client.post("/api/v1/auth/logout")
+    assert client.post(f"/api/v1/restaurants/{restaurant['id']}/menu/generate-description", json={"name": "Toast"}).status_code == 401
+
+
+def test_social_image_generation_requires_gemini_configuration(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-enable-image-generation")
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Image Kitchen"}).json()
+    response = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram", "style": "cinematic", "aspect_ratio": "1:1",
+    })
+    assert response.status_code == 503
+    assert response.json()["detail"]["category"] == "configuration"
+    assert "GEMINI_API_KEY" in response.json()["detail"]["message"]
+
+
+def test_social_image_generation_handles_gemini_quota_failure_safely(monkeypatch, tmp_path):
+    class QuotaError(Exception):
+        status_code = 429
+    class FailedInteractions:
+        def create(self, **kwargs):
+            raise QuotaError("RESOURCE_EXHAUSTED: quota exceeded for secret provider request")
+    class FailedClient:
+        def __init__(self, *, api_key, http_options=None):
+            assert api_key == "server-only-test-key"
+            self.interactions = FailedInteractions()
+    monkeypatch.setenv("GEMINI_API_KEY", "server-only-test-key")
+    monkeypatch.setattr(social_api, "GENERATED_IMAGE_DIR", tmp_path)
+    monkeypatch.setattr(social_api.genai, "Client", FailedClient)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Image Kitchen"}).json()
+    response = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "facebook", "style": "minimalist", "aspect_ratio": "16:9",
+    })
+    assert response.status_code == 503
+    assert response.json()["detail"]["category"] == "quota"
+    assert "server-only-test-key" not in response.text
+    assert "secret provider request" not in response.text
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_gemini_image_generation_logs_google_400_body_safely(monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    provider_message = (
+        "The value 'IMAGE' is not supported for 'response_modalities[0]'. "
+        "Supported values: 'text', 'image', 'audio', 'video', 'document'."
+    )
+    response_body = json.dumps({
+        "error": {"message": provider_message, "code": "invalid_request"},
+        "debug": "server-only-test-key",
+        "client_secret": "private-client-secret",
+    })
+
+    class GoogleBadRequest(Exception):
+        status_code = 400
+
+        def __init__(self):
+            self.message = provider_message
+            self.response = SimpleNamespace(text=response_body)
+            super().__init__("Gemini returned HTTP 400")
+
+    class Interactions:
+        def create(self, **_kwargs):
+            raise GoogleBadRequest()
+
+    class Client:
+        def __init__(self, *, api_key, http_options=None):
+            assert api_key == "server-only-test-key"
+            self.interactions = Interactions()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "server-only-test-key")
+    monkeypatch.setattr(social_api.genai, "Client", Client)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Gemini 400 Kitchen"}).json()
+
+    response = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram", "style": "minimalist", "aspect_ratio": "1:1",
+    })
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["category"] == "invalid_request"
+    assert provider_message not in response.text
+    diagnostic = next(record.message for record in caplog.records if "Gemini image generation failed" in record.message)
+    assert provider_message in diagnostic
+    assert '"code": "invalid_request"' in diagnostic
+    assert "server-only-test-key" not in diagnostic
+    assert "private-client-secret" not in diagnostic
+
+
+@pytest.mark.parametrize(("status_code", "provider_message", "expected_category"), [
+    (400, "API key not valid: private-key-value", "authentication"),
+    (404, "Model gemini-image-model was not found", "invalid_model"),
+    (429, "RESOURCE_EXHAUSTED: quota exceeded", "quota"),
+])
+def test_gemini_image_generation_classifies_credentials_model_and_quota_errors(
+    monkeypatch, status_code, provider_message, expected_category,
+):
+    class ProviderError(Exception):
+        def __init__(self, message):
+            self.status_code = status_code
+            super().__init__(message)
+
+    class Interactions:
+        def create(self, **_kwargs):
+            raise ProviderError(provider_message)
+
+    class Client:
+        def __init__(self, *, api_key, http_options=None):
+            assert api_key == "server-only-test-key"
+            self.interactions = Interactions()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "server-only-test-key")
+    monkeypatch.setattr(social_api.genai, "Client", Client)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Classified Image Kitchen"}).json()
+    response = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram", "style": "minimalist", "aspect_ratio": "1:1",
+    })
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["category"] == expected_category
+    assert "private-key-value" not in response.text
+    assert "server-only-test-key" not in response.text
+
+
+def test_social_image_generation_classifies_sdk_connection_failure_safely(monkeypatch):
+    class APIConnectionError(Exception):
+        pass
+    class FailedInteractions:
+        def create(self, **kwargs):
+            raise APIConnectionError("private endpoint details")
+    class FailedClient:
+        def __init__(self, *, api_key, http_options=None):
+            self.interactions = FailedInteractions()
+    monkeypatch.setenv("GEMINI_API_KEY", "server-only-test-key")
+    monkeypatch.setattr(social_api.genai, "Client", FailedClient)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Network Kitchen"}).json()
+    response = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram", "style": "minimalist", "aspect_ratio": "1:1",
+    })
+    assert response.status_code == 503
+    assert response.json()["detail"]["category"] == "temporary"
+    assert "private endpoint details" not in response.text
+
+
+def test_social_image_generation_timeout_returns_504_without_retrying(monkeypatch, tmp_path, caplog):
+    caplog.set_level("INFO", logger="app.main")
+    calls = []
+
+    class TimedOutInteractions:
+        def create(self, **_kwargs):
+            calls.append("gemini")
+            raise httpx.ReadTimeout("request timed out for server-only-test-key")
+
+    class Client:
+        def __init__(self, *, api_key, http_options):
+            assert api_key == "server-only-test-key"
+            assert http_options.timeout == social_api.IMAGE_GENERATION_TIMEOUT_SECONDS * 1000
+            self.interactions = TimedOutInteractions()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "server-only-test-key")
+    monkeypatch.setattr(social_api, "genai", type("Genai", (), {"Client": Client}))
+    monkeypatch.setattr(social_api, "GENERATED_IMAGE_DIR", tmp_path)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Timeout Kitchen"}).json()
+
+    response = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram", "style": "minimalist", "aspect_ratio": "1:1",
+    })
+
+    assert response.status_code == 504
+    assert response.json()["detail"] == {
+        "message": "Gemini image generation timed out. Try again shortly.",
+        "category": "timeout",
+    }
+    assert calls == ["gemini"]
+    assert "server-only-test-key" not in caplog.text
+    assert any("Gemini image generation traceback=" in record.message for record in caplog.records)
+    assert any("Social API request completed" in record.message and "duration_ms=" in record.message for record in caplog.records)
+
+
+def test_social_image_generation_rejects_invalid_gemini_image_response(monkeypatch, tmp_path):
+    class ImageResponse:
+        output_image = None
+    class FakeInteractions:
+        def create(self, **_kwargs):
+            return ImageResponse()
+    class FakeClient:
+        def __init__(self, *, api_key, http_options=None):
+            assert api_key == "server-only-test-key"
+            self.interactions = FakeInteractions()
+    monkeypatch.setenv("GEMINI_API_KEY", "server-only-test-key")
+    monkeypatch.setattr(social_api, "GENERATED_IMAGE_DIR", tmp_path)
+    monkeypatch.setattr(social_api.genai, "Client", FakeClient)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Invalid Image Kitchen"}).json()
+
+    response = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram", "style": "minimalist", "aspect_ratio": "1:1",
+    })
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == {
+        "message": "Gemini did not return a usable image. Try again shortly.",
+        "category": "provider_response",
+    }
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_social_image_generation_returns_structured_storage_error(monkeypatch, tmp_path, caplog):
+    png = valid_png_bytes()
+    class ImageBlock:
+        data = __import__("base64").b64encode(png).decode()
+        mime_type = "image/png"
+    class ImageResponse:
+        output_image = ImageBlock()
+    class FakeInteractions:
+        def create(self, **_kwargs):
+            return ImageResponse()
+    class FakeClient:
+        def __init__(self, *, api_key, http_options=None):
+            assert api_key == "server-only-test-key"
+            self.interactions = FakeInteractions()
+    monkeypatch.setenv("GEMINI_API_KEY", "server-only-test-key")
+    blocked_directory = tmp_path / "not-a-directory"
+    blocked_directory.write_text("", encoding="utf-8")
+    monkeypatch.setattr(social_api, "GENERATED_IMAGE_DIR", blocked_directory / "generated-images")
+    monkeypatch.setattr(social_api.genai, "Client", FakeClient)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Storage Failure Kitchen"}).json()
+
+    response = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "facebook", "style": "cinematic", "aspect_ratio": "1:1",
+    })
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "The generated image could not be saved. Try again."
+    failure_log = next(record for record in caplog.records if "Generated image persistence failed" in record.message)
+    assert failure_log.exc_info is not None
+    assert isinstance(failure_log.exc_info[1], FileExistsError)
+
+
+def test_social_generated_image_persists_and_is_owner_scoped(monkeypatch, tmp_path):
+    png = valid_png_bytes()
+    class ImageBlock:
+        data = __import__("base64").b64encode(png).decode()
+        mime_type = "image/png"
+    class ImageResponse:
+        output_image = ImageBlock()
+    class FakeInteractions:
+        def create(self, **kwargs):
+            captured["request"] = kwargs
+            return ImageResponse()
+    class FakeClient:
+        def __init__(self, *, api_key, http_options=None):
+            captured["api_key"] = api_key
+            self.interactions = FakeInteractions()
+    captured = {}
+    monkeypatch.setenv("GEMINI_API_KEY", "server-only-test-key")
+    monkeypatch.setattr(social_api, "GENERATED_IMAGE_DIR", tmp_path)
+    monkeypatch.setattr(social_api.genai, "Client", FakeClient)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Milda Kitchen", "restaurant_type": "Bistro", "location": "Riga"}).json()
+    generated = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram", "prompt": "Overhead seasonal pasta",
+        "style": "professional_food_photography", "aspect_ratio": "4:5",
+    })
+    assert generated.status_code == 200, generated.text
+    image = generated.json()
+    assert image["provider"] == "gemini" and image["model"] == "gemini-3.1-flash-image"
+    assert captured["api_key"] == "server-only-test-key"
+    assert captured["request"]["model"] == "gemini-3.1-flash-image"
+    assert captured["request"]["response_modalities"] == ["image"]
+    assert captured["request"]["response_format"] == {"type": "image", "aspect_ratio": "4:5"}
+    assert captured["request"]["timeout"] == social_api.IMAGE_GENERATION_TIMEOUT_SECONDS
+    assert "Milda Kitchen" in captured["request"]["input"]
+    assert "Instagram" in captured["request"]["input"]
+    assert "Overhead seasonal pasta" in captured["request"]["input"]
+    image_file = tmp_path / f"{image['id']}.png"
+    assert image_file.read_bytes() == png
+    with TestingSession() as db:
+        stored = db.get(GeneratedImage, image["id"])
+        assert stored and stored.owner_user_id == 1 and stored.restaurant_id == restaurant["id"]
+    saved = client.post("/api/v1/social/posts", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram", "caption": "Seasonal pasta",
+        "image_url": image["image_url"],
+    })
+    assert saved.status_code == 201 and saved.json()["image_url"] == image["image_url"]
+    fetched = client.get(image["image_url"])
+    assert fetched.status_code == 200 and fetched.content == png
+    assert fetched.headers["cache-control"] == "private, no-store"
+
+    # A missing session cannot generate or read images.
+    client.post("/api/v1/auth/logout")
+    unauthenticated = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram", "style": "cinematic", "aspect_ratio": "1:1",
+    })
+    assert unauthenticated.status_code == 401
+
+    other = client.post("/api/v1/auth/register", json={"email": "image-other@example.com", "password": "another-long-password-123"})
+    assert other.status_code == 201
+    assert client.get(image["image_url"]).status_code == 404
+    other_restaurant = client.post("/api/v1/restaurants", json={"name": "Other Kitchen"}).json()
+    rejected_reference = client.post("/api/v1/social/posts", json={
+        "restaurant_id": other_restaurant["id"], "platform": "instagram", "caption": "Private asset",
+        "image_url": image["image_url"],
+    })
+    assert rejected_reference.status_code == 404
+
+
+def test_product_agents_execute_individually_and_persist(monkeypatch):
+    class ProductFake:
+        name, mode = "test", "mock"
+        def generate(self, agent, instructions, context):
+            from app.agents.product_agents import PRODUCT_AGENTS
+            slug = next(k for k, v in PRODUCT_AGENTS.items() if v["name"] == agent)
+            defaults = {"str": "Grounded draft", "list": [], "bool": True, "num": 91}
+            return {key: defaults[kind] for key, kind in PRODUCT_AGENTS[slug]["schema"].items()}
+    monkeypatch.setattr("app.api.agents.get_provider", lambda: ProductFake())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Agent Kitchen", "location": "Riga"}).json()
+    agents = client.get("/api/v1/agents").json()
+    assert len(agents) == 8
+    shared = {"objective": "Grow awareness", "target_audience": "Local diners", "brief": "Lunch campaign",
+              "platform": "instagram", "language": "English", "start_date": "2026-11-11", "end_date": "2026-12-11",
+              "budget": 300, "location": "Riga", "website": "", "description": "Seasonal food", "brand_tone": "Warm",
+              "content_bundle": {"caption": "Lunch"}}
+    for agent in agents:
+        response = client.post(f"/api/v1/agents/{agent['slug']}/execute", json={"restaurant_id": restaurant["id"], "inputs": shared})
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "completed"
+        assert response.json()["output"]
+        if agent["slug"] == "campaign-manager":
+            allocation = response.json()["output"]["budget_allocation"]
+            assert all(isinstance(item, dict) and isinstance(item.get("channel"), str) and isinstance(item.get("amount"), (int, float)) for item in allocation)
+            assert sum(item["amount"] for item in allocation) == pytest.approx(shared["budget"])
+    history = client.get(f"/api/v1/agents/executions?restaurant_id={restaurant['id']}").json()
+    assert len(history) == 8
+
+
+@pytest.mark.parametrize("allocation", [
+    None,
+    {"channel": "Social", "amount": 90},
+    {"Social": 60, "Content": 40},
+    {"items": [{"name": "Content", "budget": "20"}, {"channel": "Social", "amount": 80}]},
+    "malformed",
+    [{"channel": "", "amount": 30}, {"channel": "Social", "amount": "not-a-number"}],
+])
+def test_campaign_manager_normalizes_missing_and_malformed_budget_allocations(allocation):
+    from app.agents.product_agents import validate_product_output
+
+    result = {"campaign_name": "Local launch", "objective": "Grow awareness", "audience": "Local diners",
+              "milestones": [], "status": "draft"}
+    if allocation != "missing":
+        result["budget_allocation"] = allocation
+    normalized = validate_product_output("campaign-manager", result, {"budget": 123.45})["budget_allocation"]
+
+    assert normalized
+    assert all(set(item) == {"channel", "amount"} for item in normalized)
+    assert all(isinstance(item["channel"], str) and item["channel"].strip() for item in normalized)
+    assert all(isinstance(item["amount"], (int, float)) and item["amount"] >= 0 for item in normalized)
+    assert sum(item["amount"] for item in normalized) == pytest.approx(123.45)
+
+
+def test_campaign_manager_missing_budget_allocation_uses_campaign_budget():
+    from app.agents.product_agents import validate_product_output
+
+    normalized = validate_product_output("campaign-manager", {
+        "campaign_name": "Local launch", "objective": "Grow awareness", "audience": "Local diners",
+        "milestones": [], "status": "draft",
+    }, {"budget": 0})["budget_allocation"]
+    assert normalized == [
+        {"channel": "Content production", "amount": 0.0},
+        {"channel": "Local promotion", "amount": 0.0},
+    ]
+
+
+def test_campaign_manager_workflow_uses_actual_budget_when_model_returns_object(monkeypatch):
+    from app.api import agents as agents_api
+    from app.agents.product_agents import PRODUCT_AGENTS
+
+    class ProviderWithMalformedAllocation:
+        name, mode = "test", "mock"
+        def generate(self, agent, _instructions, _context):
+            slug = next(key for key, definition in PRODUCT_AGENTS.items() if definition["name"] == agent)
+            defaults = {"str": "Draft", "list": [], "bool": True, "num": 90}
+            result = {key: defaults[kind] for key, kind in PRODUCT_AGENTS[slug]["schema"].items()}
+            if slug == "campaign-manager":
+                result["budget_allocation"] = {"Content": 20, "Local promotion": 80}
+            return result
+
+    monkeypatch.setattr(agents_api, "get_provider", lambda: ProviderWithMalformedAllocation())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Budget Workflow Kitchen"}).json()
+    response = client.post("/api/v1/agents/workflow", json={
+        "restaurant_id": restaurant["id"], "inputs": {
+            "objective": "Grow visits", "target_audience": "Local diners", "budget": 225.50,
+        },
+    })
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "completed"
+    allocation = body["results"]["campaign-manager"]["budget_allocation"]
+    assert all(isinstance(item, dict) and isinstance(item["amount"], (int, float)) for item in allocation)
+    assert sum(item["amount"] for item in allocation) == pytest.approx(225.50)
+
+
+def test_designer_agent_generates_and_stores_gemini_image_from_its_prompt(monkeypatch, tmp_path):
+    from app.api import agents as agents_api
+
+    png = valid_png_bytes()
+    captured = {}
+
+    class LiveGeminiTextProvider:
+        name, mode = "gemini", "live"
+        def generate(self, agent, _instructions, _context):
+            assert agent == "Designer"
+            return {"concepts": ["Seasonal menu hero"], "image_prompts": ["Photorealistic seasonal pasta on a Riga cafe table"],
+                    "image_generated": False, "provider_status": "prompt"}
+
+    class ImageData:
+        data = __import__("base64").b64encode(png).decode()
+        mime_type = "image/png"
+
+    class ImageResponse:
+        output_image = ImageData()
+
+    class Interactions:
+        def create(self, **kwargs):
+            captured["request"] = kwargs
+            return ImageResponse()
+
+    class Client:
+        def __init__(self, *, api_key, http_options=None):
+            captured["key"] = api_key
+            self.interactions = Interactions()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "server-only-image-test-key")
+    monkeypatch.setattr(agents_api, "get_provider", lambda: LiveGeminiTextProvider())
+    monkeypatch.setattr(social_api, "GENERATED_IMAGE_DIR", tmp_path)
+    monkeypatch.setattr(social_api.genai, "Client", Client)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Designer Kitchen", "brand_tone": "Warm"}).json()
+
+    response = client.post("/api/v1/agents/designer/execute", json={
+        "restaurant_id": restaurant["id"],
+        "inputs": {"brief": "Create a seasonal dish hero", "platform": "instagram", "brand_tone": "Warm"},
+    })
+
+    assert response.status_code == 200, response.text
+    execution = response.json()
+    output = execution["output"]
+    assert execution["status"] == "completed" and execution["mode"] == "live"
+    assert output["image_generated"] is True
+    assert output["image_url"].startswith("/api/v1/social/images/")
+    assert output["provider"] == "gemini" and output["model"] == "gemini-3.1-flash-image"
+    assert output["provider_status"] == "Generated with Gemini and saved to your workspace."
+    assert captured["key"] == "server-only-image-test-key"
+    assert captured["request"]["model"] == "gemini-3.1-flash-image"
+    assert captured["request"]["input"] == output["image_prompts"][0]
+    assert list(tmp_path.glob("*.png"))
+    fetched = client.get(output["image_url"])
+    assert fetched.status_code == 200 and fetched.content == png
+
+
+def test_designer_simulation_and_missing_image_key_never_claim_generation(monkeypatch):
+    from app.api import agents as agents_api
+
+    simulated = client.post("/api/v1/restaurants", json={"name": "Simulation Kitchen"}).json()
+    simulation_response = client.post("/api/v1/agents/designer/execute", json={
+        "restaurant_id": simulated["id"], "inputs": {"brief": "Seasonal dish", "platform": "instagram", "brand_tone": "Warm"},
+    })
+    assert simulation_response.status_code == 200
+    assert simulation_response.json()["output"]["image_generated"] is False
+    assert simulation_response.json()["output"]["provider_status"] == "Simulation mode; no actual image was generated."
+
+    class LiveGeminiTextProvider:
+        name, mode = "gemini", "live"
+        def generate(self, *_args):
+            return {"concepts": [], "image_prompts": ["A restaurant table"], "image_generated": False, "provider_status": "prompt"}
+
+    monkeypatch.setattr(agents_api, "get_provider", lambda: LiveGeminiTextProvider())
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    missing_key = client.post("/api/v1/agents/designer/execute", json={
+        "restaurant_id": simulated["id"], "inputs": {"brief": "Seasonal dish", "platform": "instagram", "brand_tone": "Warm"},
+    })
+    assert missing_key.status_code == 200
+    assert missing_key.json()["status"] == "failed"
+    assert missing_key.json()["output"]["image_generated"] is False
+    assert "GEMINI_API_KEY" in missing_key.json()["output"]["provider_status"]
+
+
+@pytest.mark.skipif(os.getenv("RUN_LIVE_GEMINI_IMAGE_TEST") != "1", reason="Set RUN_LIVE_GEMINI_IMAGE_TEST=1 to make one real Gemini image request.")
+def test_live_gemini_image_generation_saves_and_serves_real_image(monkeypatch, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+
+    assert os.getenv("GEMINI_API_KEY", "").strip(), "GEMINI_API_KEY must be configured for the live image smoke test."
+    monkeypatch.setattr(social_api, "GENERATED_IMAGE_DIR", tmp_path)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Gemini Image Smoke Test", "restaurant_type": "Cafe"}).json()
+    response = client.post("/api/v1/social/generate-image", json={
+        "restaurant_id": restaurant["id"], "platform": "instagram",
+        "prompt": "A single golden croissant on a white ceramic plate, natural cafe window light, no lettering",
+        "style": "professional_food_photography", "aspect_ratio": "1:1",
+    })
+
+    assert response.status_code == 200, response.text
+    generated = response.json()
+    assert generated["provider"] == "gemini" and generated["model"] == social_api.IMAGE_MODEL
+    assert generated["image_url"].startswith("/api/v1/social/images/")
+    assert list(tmp_path.iterdir())
+    served = client.get(generated["image_url"])
+    assert served.status_code == 200
+    with Image.open(BytesIO(served.content)) as image:
+        image.verify()
+
+
+def test_agent_workflow_retains_successes_when_one_agent_fails(monkeypatch):
+    class PartialFake:
+        name, mode = "test", "mock"
+        def generate(self, agent, instructions, context):
+            if agent == "Designer": raise RuntimeError("design unavailable")
+            from app.agents.product_agents import PRODUCT_AGENTS
+            slug = next(k for k, v in PRODUCT_AGENTS.items() if v["name"] == agent)
+            defaults = {"str": "Draft", "list": [], "bool": False, "num": 88}
+            return {key: defaults[kind] for key, kind in PRODUCT_AGENTS[slug]["schema"].items()}
+    monkeypatch.setattr("app.api.agents.get_provider", lambda: PartialFake())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Partial Kitchen"}).json()
+    response = client.post("/api/v1/agents/workflow", json={"restaurant_id": restaurant["id"], "inputs": {"objective": "Grow awareness"}})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "partial_failure"
+    assert len(body["executions"]) == 8
+    assert body["executions"][0]["status"] == "completed"
+    assert body["executions"][2]["status"] == "failed"
+    assert body["executions"][-1]["agent"] == "Quality Assurance"
+
+
+def test_mock_provider_runs_new_agent_workflow_and_review_response():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Mock Kitchen", "location": "Riga"}).json()
+    response = client.post("/api/v1/agents/workflow", json={"restaurant_id": restaurant["id"], "inputs": {"objective": "Grow awareness"}})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "completed"
+    assert all(run["provider"] == "mock" and run["status"] == "completed" for run in body["executions"])
+    assert body["results"]["designer"]["image_generated"] is False
+    assert body["results"]["data-analyst"]["limitations"]
+    review = client.post("/api/v1/reviews", json={"restaurant_id": restaurant["id"], "customer_name": "Guest", "rating": 4, "comment": "Good"}).json()
+    suggestion = client.post(f"/api/v1/reviews/{review['id']}/suggest-response")
+    assert suggestion.status_code == 200 and suggestion.json()["saved"] is False
+
+
+def test_reviews_reservations_analytics_qr_and_owner_isolation():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Operations Kitchen"}).json()
+    review = client.post("/api/v1/reviews", json={"restaurant_id": restaurant["id"], "customer_name": "Guest", "rating": 5, "comment": "Lovely"})
+    assert review.status_code == 201
+    saved_review = client.put(f"/api/v1/reviews/{review.json()['id']}/response", json={"response": "Thank you"})
+    assert saved_review.json()["response"] == "Thank you"
+    reservation = client.post("/api/v1/reservations", json={"restaurant_id": restaurant["id"], "customer_name": "Guest", "contact": "guest@example.com", "starts_at": "2026-12-01T18:00:00Z", "guests": 3})
+    assert reservation.status_code == 201
+    assert client.put(f"/api/v1/reservations/{reservation.json()['id']}/status", json={"status": "cancelled"}).json()["status"] == "cancelled"
+    analytics = client.get("/api/v1/analytics/summary").json()
+    assert analytics["reviews"] == 1 and analytics["average_rating"] == 5.0
+    assert analytics["external_reach"] is None
+    assert client.get(f"/api/v1/public/restaurants/{restaurant['id']}/qr.png").headers["content-type"] == "image/png"
+    client.post("/api/v1/auth/logout")
+    client.post("/api/v1/auth/login", json={"email": "suite@example.com", "password": "suite-test-password-123"})
+    other = client.post("/api/v1/auth/register", json={"email": "second-ops@example.com", "password": "another-long-password-123"})
+    assert other.status_code == 201
+    assert client.get(f"/api/v1/reviews?restaurant_id={restaurant['id']}").status_code == 404
+    assert client.get(f"/api/v1/reservations?restaurant_id={restaurant['id']}").status_code == 404
+    assert client.get(f"/api/v1/agents/executions?restaurant_id={restaurant['id']}").status_code == 404
+
+
+def test_campaign_update_and_delete_preserve_owner_scope():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Campaign CRUD Kitchen"}).json()
+    body = {"restaurant_id": restaurant["id"], "name": "Seasonal awareness", "objective": "Increase neighborhood visits", "target_audience": "Nearby diners", "budget": 200, "start_date": "2026-11-01", "end_date": "2026-11-30"}
+    campaign = client.post("/api/v1/campaigns", json=body).json()
+    updated = client.put(f"/api/v1/campaigns/{campaign['id']}", json={**body, "name": "Updated seasonal awareness"})
+    assert updated.status_code == 200 and updated.json()["name"] == "Updated seasonal awareness"
+    client.post("/api/v1/auth/logout")
+    client.post("/api/v1/auth/register", json={"email": "campaign-other@example.com", "password": "another-long-password-123"})
+    assert client.delete(f"/api/v1/campaigns/{campaign['id']}").status_code == 404
+
+
+def test_user_data_isolation_covers_restaurants_campaigns_and_dashboard():
+    with TestingSession() as db:
+        legacy = Restaurant(name="Unassigned legacy record")
+        db.add(legacy)
+        db.commit()
+        legacy_id = legacy.id
+
+    assert client.get("/api/v1/restaurants").json() == []
+    assert client.get(f"/api/v1/restaurants/{legacy_id}").status_code == 404
+
+    owned = client.post("/api/v1/restaurants", json={"name": "Private Kitchen"}).json()
+    campaign_payload = {
+        "restaurant_id": owned["id"],
+        "name": "Private campaign",
+        "objective": "Keep this campaign private",
+        "target_audience": "Nearby diners",
+        "budget": 500,
+        "start_date": "2026-06-01",
+        "end_date": "2026-06-30",
+    }
+    campaign = client.post("/api/v1/campaigns", json=campaign_payload)
+    assert campaign.status_code == 201
+    first_user_campaign = campaign.json()
+
+    second_user = client.post(
+        "/api/v1/auth/register",
+        json={"email": "second-owner@example.com", "password": "another-long-test-password"},
+    )
+    assert second_user.status_code == 201
+    assert client.get("/api/v1/restaurants").json() == []
+    assert client.get(f"/api/v1/restaurants/{owned['id']}").status_code == 404
+    assert client.put(f"/api/v1/restaurants/{owned['id']}", json={"name": "Hijack Attempt"}).status_code == 404
+    assert client.delete(f"/api/v1/restaurants/{owned['id']}").status_code == 404
+    assert client.get("/api/v1/campaigns").json() == []
+    assert client.get(f"/api/v1/campaigns/{first_user_campaign['id']}").status_code == 404
+    assert client.get(f"/api/v1/campaigns/runs/{first_user_campaign['run_id']}").status_code == 404
+    assert client.post(f"/api/v1/campaigns/{first_user_campaign['id']}/retry").status_code == 404
+    assert client.post("/api/v1/campaigns", json=campaign_payload).status_code == 404
+    summary = client.get("/api/v1/dashboard/summary").json()
+    assert summary["total_restaurants"] == 0
+    assert summary["total_campaigns"] == 0
+
+    second_owned = client.post("/api/v1/restaurants", json={"name": "Second User Kitchen"}).json()
+    assert [item["id"] for item in client.get("/api/v1/restaurants").json()] == [second_owned["id"]]
+
+    client.post("/api/v1/auth/logout")
+    first_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": "suite@example.com", "password": "suite-test-password-123"},
+    )
+    assert first_login.status_code == 200
+    assert [item["id"] for item in client.get("/api/v1/restaurants").json()] == [owned["id"]]
+    assert [item["id"] for item in client.get("/api/v1/campaigns").json()] == [first_user_campaign["id"]]
+    with TestingSession() as db:
+        assert db.get(Restaurant, legacy_id) is not None, "Legacy rows remain preserved for an explicit ownership migration."
+
+def test_restaurant_validation():
+    assert client.post("/api/v1/restaurants", json={"name": "x"}).status_code == 422
+
+
+def test_restaurant_profile_upload_menu_and_social_draft_workflow(monkeypatch, tmp_path):
+    restaurant = client.post("/api/v1/restaurants", json={
+        "name": "Sample Trattoria", "restaurant_type": "Italian", "address": "12 Market Street",
+        "phone": "+1 555 0123", "status": "active", "opening_hours": {"monday": "09:00-21:00"},
+    }).json()
+    rid = restaurant["id"]
+    assert restaurant["address"] == "12 Market Street"
+    monkeypatch.setattr(uploads_api, "UPLOAD_DIR", tmp_path)
+    static_route = next(route for route in app.routes if getattr(route, "name", None) == "uploads")
+    monkeypatch.setattr(static_route.app, "directory", str(tmp_path))
+    monkeypatch.setattr(static_route.app, "all_directories", [str(tmp_path)])
+    png_header = b"\x89PNG\r\n\x1a\n" + b"sample-image"
+    image = client.post(f"/api/v1/restaurants/{rid}/images?kind=cover", files={"file": ("cover.png", png_header, "image/png")})
+    assert image.status_code == 200
+    assert client.get(image.json()["url"]).content == png_header
+    assert client.post(f"/api/v1/restaurants/{rid}/images?kind=cover", files={"file": ("bad.png", b"<svg/>", "image/png")}).status_code == 415
+    category = client.post(f"/api/v1/restaurants/{rid}/menu/categories", json={"name": "Pasta"})
+    assert category.status_code == 201
+    cid = category.json()["id"]
+    created = client.post(f"/api/v1/restaurants/{rid}/menu/items", json={"category_id": cid, "name": "Rigatoni", "description": "Tomato and basil", "price": 18.5, "currency": "USD"})
+    assert created.status_code == 201
+    item = created.json()
+    item["available"] = False
+    assert client.put(f"/api/v1/restaurants/{rid}/menu/items/{item['id']}", json=item).status_code == 200
+    assert client.get(f"/api/v1/public/restaurants/{rid}/menu").json()["items"] == []
+    item["available"] = True
+    client.put(f"/api/v1/restaurants/{rid}/menu/items/{item['id']}", json=item)
+    assert client.get(f"/api/v1/public/restaurants/{rid}/menu").json()["items"][0]["name"] == "Rigatoni"
+    caption = client.post("/api/v1/social/generate-caption", json={"restaurant_id": rid, "platform": "instagram"})
+    assert caption.status_code == 200 and "caption" in caption.json()
+    draft = client.post("/api/v1/social/posts", json={"restaurant_id": rid, "platform": "instagram", "caption": caption.json()["caption"]})
+    assert draft.status_code == 201 and draft.json()["status"] == "draft"
+    exported = client.get(f"/api/v1/social/posts/{draft.json()['id']}/export")
+    assert exported.status_code == 200 and "Rigatoni" not in exported.text
+    assert client.get("/api/v1/social/connections").json()["instagram"]["connected"] is False
+    summary = client.get("/api/v1/dashboard/summary").json()
+    assert summary["total_menu_items"] == 1 and summary["total_social_drafts"] == 1
+
+
+def test_meta_setup_state_oauth_and_page_tokens_stay_server_side(monkeypatch):
+    for name in ("META_APP_ID", "META_APP_SECRET", "META_REDIRECT_URL", "META_GRAPH_API_VERSION", "META_TOKEN_ENCRYPTION_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    status = client.get("/api/v1/social/connections").json()
+    assert status["facebook"]["status"] == "setup_required"
+    assert client.get("/api/v1/social/meta/connect").status_code == 503
+
+    monkeypatch.setenv("META_APP_ID", "test-app")
+    monkeypatch.setenv("META_APP_SECRET", "test-app-secret")
+    monkeypatch.setenv("META_REDIRECT_URL", "http://localhost:8000/api/v1/social/meta/callback")
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v22.0")
+    monkeypatch.setenv("META_TOKEN_ENCRYPTION_KEY", "test-encryption-key")
+    auth_url = client.get("/api/v1/social/meta/connect").json()["authorization_url"]
+    assert "pages_manage_posts" in auth_url and "instagram_content_publish" in auth_url
+
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Meta Kitchen"}).json()
+    with TestingSession() as db:
+        owner_id = db.scalar(select(Restaurant.owner_user_id).where(Restaurant.id == restaurant["id"]))
+        db.add(SocialConnection(owner_user_id=owner_id, user_token=social_api.encrypt_token("user-secret-token")))
+        db.commit()
+
+    def fake_meta(method, path, *, params=None, data=None, timeout=25):
+        assert "user-secret-token" in (params or {}).values()
+        return {"data": [{"id": "page-1", "name": "Meta Kitchen Page", "access_token": "page-secret-token",
+                          "instagram_business_account": {"id": "ig-1", "username": "meta_kitchen"}}]}
+    monkeypatch.setattr(social_api, "meta_request", fake_meta)
+    pages = client.get("/api/v1/social/meta/pages")
+    assert pages.status_code == 200
+    assert pages.json()[0]["instagram"]["id"] == "ig-1"
+    assert "page-secret-token" not in pages.text
+    selected = client.post("/api/v1/social/meta/select", json={"page_id": "page-1", "instagram_id": "ig-1"})
+    assert selected.status_code == 200 and selected.json()["instagram"]["connected"] is True
+    assert "page-secret-token" not in selected.text
+    with TestingSession() as db:
+        connection = db.scalar(select(SocialConnection))
+        assert connection.page_token != "page-secret-token"
+        assert social_api.decrypt_token(connection.page_token) == "page-secret-token"
+
+
+def test_instagram_unified_login_state_and_token_storage(monkeypatch):
+    monkeypatch.setenv("META_APP_ID", "unified-app")
+    monkeypatch.setenv("META_APP_SECRET", "private-app-secret")
+    monkeypatch.setenv("META_INSTAGRAM_UNIFIED_CONFIG_ID", "unified-config")
+    monkeypatch.setenv("META_INSTAGRAM_REDIRECT_URL", "http://localhost:8000/api/v1/social/instagram/callback")
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v22.0")
+    monkeypatch.setenv("META_TOKEN_ENCRYPTION_KEY", "test-encryption-key")
+    response = client.get("/api/v1/social/instagram/connect")
+    assert response.status_code == 200
+    from urllib.parse import parse_qs, urlsplit
+    auth = urlsplit(response.json()["authorization_url"])
+    params = parse_qs(auth.query)
+    assert params["config_id"] == ["unified-config"] and "scope" not in params
+    expected_redirect = "http://localhost:8000/api/v1/social/instagram/callback"
+    assert params["redirect_uri"] == [expected_redirect]
+    state = params["state"][0]
+    assert social_api.verify_instagram_state(state) > 0
+    assert client.get("/api/v1/social/instagram/callback", params={"state": "invalid", "code": "x"}, follow_redirects=False).status_code == 400
+
+    def fake_meta(method, path, *, params=None, data=None, timeout=25):
+        if path == "oauth/access_token":
+            assert params["redirect_uri"] == expected_redirect
+            return {"access_token": "unified-private-token", "token_type": "bearer", "expires_in": 7200}
+        assert path == "me/assigned_instagram_accounts"
+        assert params["fields"] == "id,username"
+        assert params["access_token"] == "unified-private-token"
+        return {"data": [{"id": "770", "username": "unified_kitchen"}]}
+
+    monkeypatch.setattr(social_api, "meta_request", fake_meta)
+    callback = client.get("/api/v1/social/instagram/callback", params={"state": state, "code": "temporary-code"}, follow_redirects=False)
+    assert callback.status_code == 307 and "instagram_connected=1" in callback.headers["location"]
+    with TestingSession() as db:
+        connection = db.scalar(select(SocialConnection))
+        assert connection.instagram_token != "unified-private-token"
+        assert social_api.decrypt_token(connection.instagram_token) == "unified-private-token"
+        assert connection.instagram_id == "770" and connection.instagram_username == "unified_kitchen"
+        assert connection.instagram_token_expires_at is not None
+        assert connection.instagram_token_expires_at.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc)
+    status = client.get("/api/v1/social/connections").json()
+    assert status["instagram"]["connected"] is True and status["instagram"]["account"] == "@unified_kitchen"
+    assert status["instagram_token_expiry_status"] == "known"
+    assert "expires at" in status["instagram"]["message"]
+    assert client.delete("/api/v1/social/meta/connect").status_code == 204
+    assert client.get("/api/v1/social/connections").json()["instagram"]["connected"] is True
+    assert client.delete("/api/v1/social/instagram/connect").status_code == 204
+    assert client.get("/api/v1/social/connections").json()["instagram"]["connected"] is False
+
+
+def test_instagram_token_expiry_parser_uses_only_explicit_meta_fields():
+    now = datetime(2026, 11, 22, tzinfo=timezone.utc)
+    assert social_api._token_expiry_from_response({}, now=now) is None
+    assert social_api._token_expiry_from_response({"expires_in": 0}, now=now) == now
+    assert social_api._token_expiry_from_response({"expires_in": "3600"}, now=now) == now + timedelta(hours=1)
+    assert social_api._token_expiry_from_response({"expires_at": 1795305600}, now=now) == datetime.fromtimestamp(1795305600, tz=timezone.utc)
+
+
+def test_instagram_unified_login_falls_back_to_granular_scopes_and_keeps_unknown_expiry(monkeypatch):
+    monkeypatch.setenv("META_APP_ID", "unified-app")
+    monkeypatch.setenv("META_APP_SECRET", "private-app-secret")
+    monkeypatch.setenv("META_INSTAGRAM_UNIFIED_CONFIG_ID", "unified-config")
+    monkeypatch.setenv("META_INSTAGRAM_REDIRECT_URL", "http://localhost:8000/api/v1/social/instagram/callback")
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v27.0")
+    monkeypatch.setenv("META_TOKEN_ENCRYPTION_KEY", "test-encryption-key")
+    auth = client.get("/api/v1/social/instagram/connect").json()["authorization_url"]
+    from urllib.parse import parse_qs, urlsplit
+    state = parse_qs(urlsplit(auth).query)["state"][0]
+    calls = []
+
+    def fake_meta(method, path, *, params=None, data=None, timeout=25):
+        calls.append((method, path, params))
+        if path == "oauth/access_token":
+            return {"access_token": "fallback-token", "granular_scopes": [
+                {"scope": "instagram_business_basic", "target_ids": ["881"]},
+            ]}
+        if path == "me/assigned_instagram_accounts":
+            raise RuntimeError("assigned assets unavailable")
+        if path == "881":
+            return {"id": "881", "username": "fallback_kitchen"}
+        raise AssertionError(f"Unexpected Meta request: {path}")
+
+    monkeypatch.setattr(social_api, "meta_request", fake_meta)
+    callback = client.get("/api/v1/social/instagram/callback", params={"state": state, "code": "one-time-code"}, follow_redirects=False)
+    assert callback.status_code == 307 and "instagram_connected=1" in callback.headers["location"]
+    assert [call[1] for call in calls] == ["oauth/access_token", "me/assigned_instagram_accounts", "881"]
+    assert calls[1][2]["fields"] == "id,username"
+    with TestingSession() as db:
+        connection = db.scalar(select(SocialConnection))
+        assert connection.instagram_id == "881"
+        assert connection.instagram_token_expires_at is None
+    status = client.get("/api/v1/social/connections").json()
+    assert status["instagram_token_expiry_status"] == "unknown"
+    assert "expiry metadata" in status["instagram"]["message"]
+
+
+def test_expired_unified_instagram_token_requires_reconnection(monkeypatch):
+    for key, value in {"META_APP_ID": "test-app", "META_APP_SECRET": "test-app-secret",
+        "META_INSTAGRAM_UNIFIED_CONFIG_ID": "test-config", "META_INSTAGRAM_REDIRECT_URL": "http://localhost:8000/api/v1/social/instagram/callback",
+        "META_GRAPH_API_VERSION": "v27.0", "META_TOKEN_ENCRYPTION_KEY": "test-encryption-key"}.items():
+        monkeypatch.setenv(key, value)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Expired Instagram Kitchen"}).json()
+    with TestingSession() as db:
+        owner_id = db.scalar(select(Restaurant.owner_user_id).where(Restaurant.id == restaurant["id"]))
+        db.add(SocialConnection(owner_user_id=owner_id, instagram_id="ig-expired", instagram_username="expired_kitchen",
+            instagram_token=social_api.encrypt_token("expired-token"),
+            instagram_token_expires_at=datetime.now(timezone.utc) - timedelta(minutes=1)))
+        db.commit()
+    post = client.post("/api/v1/social/posts", json={"restaurant_id": restaurant["id"], "platform": "instagram",
+        "caption": "Dinner", "image_url": "https://cdn.example.test/dinner.jpg"}).json()
+    client.post(f"/api/v1/social/posts/{post['id']}/approve")
+    response = client.post(f"/api/v1/social/posts/{post['id']}/publish")
+    assert response.status_code == 502
+    assert "expired" in response.json()["detail"]
+    assert client.get("/api/v1/social/connections").json()["instagram_token_expiry_status"] == "expired"
+
+
+def test_meta_publish_approval_and_failure_history(monkeypatch):
+    monkeypatch.setenv("META_APP_ID", "test-app")
+    monkeypatch.setenv("META_APP_SECRET", "test-app-secret")
+    monkeypatch.setenv("META_REDIRECT_URL", "http://localhost:8000/api/v1/social/meta/callback")
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v22.0")
+    monkeypatch.setenv("META_TOKEN_ENCRYPTION_KEY", "test-encryption-key")
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Publisher Kitchen"}).json()
+    with TestingSession() as db:
+        owner_id = db.scalar(select(Restaurant.owner_user_id).where(Restaurant.id == restaurant["id"]))
+        db.add(SocialConnection(owner_user_id=owner_id, page_id="page-42", page_name="Page 42",
+                                page_token=social_api.encrypt_token("private-page-token")))
+        db.commit()
+    draft = client.post("/api/v1/social/posts", json={"restaurant_id": restaurant["id"], "platform": "facebook",
+        "caption": "Fresh pasta", "image_url": "https://cdn.example.test/pasta.jpg"}).json()
+    assert client.post(f"/api/v1/social/posts/{draft['id']}/publish").status_code == 502
+    assert client.post(f"/api/v1/social/posts/{draft['id']}/approve").status_code == 200
+    calls = []
+    def fake_meta(method, path, *, params=None, data=None, timeout=25):
+        calls.append((method, path, data))
+        assert "private-page-token" in (data or {}).values()
+        return {"post_id": "page_42_123"}
+    monkeypatch.setattr(social_api, "meta_request", fake_meta)
+    published = client.post(f"/api/v1/social/posts/{draft['id']}/publish")
+    assert published.status_code == 200
+    assert published.json()["status"] == "published" and published.json()["platform_post_id"] == "page_42_123"
+    assert published.json()["published_at"] and "private-page-token" not in published.text
+    assert calls[0][1] == "page-42/photos"
+
+    other = client.post("/api/v1/social/posts", json={"restaurant_id": restaurant["id"], "platform": "facebook",
+        "caption": "Dinner", "image_url": "https://cdn.example.test/dinner.jpg"}).json()
+    client.post(f"/api/v1/social/posts/{other['id']}/approve")
+    monkeypatch.setattr(social_api, "meta_request", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Meta permission denied")))
+    failed = client.post(f"/api/v1/social/posts/{other['id']}/publish")
+    assert failed.status_code == 502
+    assert failed.json()["detail"] == "Meta permission denied"
+    history = client.get("/api/v1/social/posts").json()
+    error_post = next(item for item in history if item["id"] == other["id"])
+    assert error_post["status"] == "failed" and error_post["api_error"] == "Meta permission denied"
+
+
+def test_meta_instagram_image_container_publish(monkeypatch):
+    for key, value in {"META_APP_ID": "test-app", "META_APP_SECRET": "test-app-secret",
+        "META_REDIRECT_URL": "http://localhost:8000/api/v1/social/meta/callback", "META_GRAPH_API_VERSION": "v22.0",
+        "META_TOKEN_ENCRYPTION_KEY": "test-encryption-key"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(social_api.time, "sleep", lambda _seconds: None)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Instagram Kitchen"}).json()
+    with TestingSession() as db:
+        owner_id = db.scalar(select(Restaurant.owner_user_id).where(Restaurant.id == restaurant["id"]))
+        db.add(SocialConnection(owner_user_id=owner_id, page_id="page-ig", page_name="IG Page",
+            page_token=social_api.encrypt_token("page-token"), instagram_id="ig-account", instagram_username="ig_kitchen"))
+        db.commit()
+    post = client.post("/api/v1/social/posts", json={"restaurant_id": restaurant["id"], "platform": "instagram",
+        "caption": "Lunch special", "image_url": "https://cdn.example.test/lunch.jpg"}).json()
+    client.post(f"/api/v1/social/posts/{post['id']}/approve")
+    calls = []
+    def fake_meta(method, path, *, params=None, data=None, timeout=25):
+        calls.append((method, path))
+        if path == "ig-account/media": return {"id": "container-123"}
+        if path == "container-123": return {"status_code": "FINISHED"}
+        if path == "ig-account/media_publish": return {"id": "ig-post-456"}
+        raise AssertionError(f"Unexpected Graph API request: {method} {path}")
+    monkeypatch.setattr(social_api, "meta_request", fake_meta)
+    result = client.post(f"/api/v1/social/posts/{post['id']}/publish")
+    assert result.status_code == 200
+    assert result.json()["platform_post_id"] == "ig-post-456"
+    assert calls == [("POST", "ig-account/media"), ("GET", "container-123"), ("POST", "ig-account/media_publish")]
+
+
+def test_campaign_approval_requires_completed_qa_and_is_scoped():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Review Kitchen"}).json()
+    campaign = client.post("/api/v1/campaigns", json={
+        "restaurant_id": restaurant["id"], "name": "Review campaign", "objective": "Increase local weekday visits",
+        "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30",
+    }).json()
+    assert campaign["status"] == "completed"
+    assert campaign["qa_feedback"]["approved"] is True
+    decided = client.post(f"/api/v1/approvals/campaigns/{campaign['id']}", json={"decision": "approved", "reviewer": "forged@example.com", "notes": "Reviewed"})
+    assert decided.status_code == 201
+    assert decided.json()["decision"] == "approved"
+    assert decided.json()["reviewer"] == "suite@example.com"
+    assert client.get(f"/api/v1/campaigns/{campaign['id']}").json()["approval_status"] == "approved"
+    assert client.get("/api/v1/approvals").json()[0]["campaign_id"] == campaign["id"]
+    summary = client.get("/api/v1/dashboard/summary").json()
+    assert summary["awaiting_approval"] == 0
+    assert summary["approval_rate"] == 100.0
+
+    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/register", json={"email": "other-reviewer@example.com", "password": "another-long-test-password"}).status_code == 201
+    assert client.get("/api/v1/approvals").json() == []
+    assert client.post(f"/api/v1/approvals/campaigns/{campaign['id']}", json={"decision": "rejected"}).status_code == 404
+
+
+def test_async_campaign_execution_returns_persisted_run_and_completes():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Async Kitchen"}).json()
+    response = client.post("/api/v1/campaigns/async", json={
+        "restaurant_id": restaurant["id"], "name": "Async campaign", "objective": "Prepare a campaign without blocking the browser",
+        "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30",
+    })
+    assert response.status_code == 202
+    initial = response.json()
+    assert initial["status"] == "running"
+    saved = client.get(f"/api/v1/campaigns/{initial['id']}").json()
+    assert saved["status"] == "completed"
+    assert len(saved["workflow_progress"]) >= 8
+
+
+def test_approval_cannot_bypass_failed_quality_review():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "QA Gate Kitchen"}).json()
+    campaign = client.post("/api/v1/campaigns", json={
+        "restaurant_id": restaurant["id"], "name": "QA gate campaign", "objective": "Protect the human review process",
+        "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30",
+    }).json()
+    with TestingSession() as db:
+        saved = db.get(Campaign, campaign["id"])
+        saved.status = "needs_revision"
+        saved.qa_feedback = {"approved": False}
+        db.commit()
+    approved = client.post(f"/api/v1/approvals/campaigns/{campaign['id']}", json={"decision": "approved"})
+    assert approved.status_code == 409
+    rejected = client.post(f"/api/v1/approvals/campaigns/{campaign['id']}", json={"decision": "rejected", "notes": "QA failed"})
+    assert rejected.status_code == 201
+
+
+def test_qa_revision_can_be_retried_without_repeating_specialist_work():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Revision Kitchen"}).json()
+    campaign = client.post("/api/v1/campaigns", json={
+        "restaurant_id": restaurant["id"], "name": "Revision campaign", "objective": "Refresh the final quality review",
+        "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30",
+    }).json()
+    with TestingSession() as db:
+        saved = db.get(Campaign, campaign["id"])
+        saved.status = "needs_revision"
+        saved.agent_outputs = {**saved.agent_outputs, "Quality Assurance": {**saved.agent_outputs["Quality Assurance"], "approved": False}}
+        saved.qa_feedback = {"approved": False, "feedback": "Please recheck."}
+        db.commit()
+    response = client.post(f"/api/v1/campaigns/{campaign['id']}/retry/async")
+    assert response.status_code == 202
+    refreshed = client.get(f"/api/v1/campaigns/{campaign['id']}").json()
+    assert refreshed["status"] == "completed"
+    assert refreshed["qa_feedback"]["approved"] is True
+
+
+def test_campaign_exports_are_authenticated_scoped_and_email_is_draft_only():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Export Kitchen"}).json()
+    campaign = client.post("/api/v1/campaigns", json={
+        "restaurant_id": restaurant["id"], "name": "Export campaign", "objective": "Prepare a reusable seasonal campaign",
+        "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30",
+    }).json()
+    csv_response = client.get(f"/api/v1/approvals/campaigns/{campaign['id']}/export.csv")
+    assert csv_response.status_code == 200
+    assert "text/csv" in csv_response.headers["content-type"]
+    assert "Project Manager" in csv_response.text
+    draft = client.get(f"/api/v1/approvals/campaigns/{campaign['id']}/email-draft.eml")
+    assert draft.status_code == 200
+    assert "DRAFT - NOT SENT" in draft.text
+    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/register", json={"email": "export-other@example.com", "password": "another-long-test-password"}).status_code == 201
+    assert client.get(f"/api/v1/approvals/campaigns/{campaign['id']}/export.csv").status_code == 404
+    assert client.get(f"/api/v1/approvals/campaigns/{campaign['id']}/email-draft.eml").status_code == 404
+
+
+def test_csv_export_neutralizes_spreadsheet_formulas():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Formula Kitchen"}).json()
+    response = client.post("/api/v1/campaigns", json={
+        "restaurant_id": restaurant["id"], "name": "=HYPERLINK(\"https://example.invalid\")", "objective": "Prevent spreadsheet formulas from executing",
+        "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30",
+    })
+    assert response.status_code == 201
+    exported = client.get(f"/api/v1/approvals/campaigns/{response.json()['id']}/export.csv")
+    assert "'=HYPERLINK" in exported.text
+
+def test_auth_registration_hashes_password_and_creates_session():
+    response = client.post("/api/v1/auth/register", json={"email": "  TEST@example.com ", "password": "a-long-test-password"})
+    assert response.status_code == 201
+    assert response.json()["email"] == "test@example.com"
+    assert "password" not in response.json() and "password_hash" not in response.json()
+    assert "restaurantai_session=" in response.headers["set-cookie"]
+    assert "httponly" in response.headers["set-cookie"].lower()
+    assert "samesite=lax" in response.headers["set-cookie"].lower()
+    assert "path=/" in response.headers["set-cookie"].lower()
+    assert "max-age=1209600" in response.headers["set-cookie"].lower()
+    assert "secure" not in response.headers["set-cookie"].lower()
+    session_token = client.cookies.get(SESSION_COOKIE)
+    assert session_token
+    with TestingSession() as db:
+        user = db.scalar(select(User).where(User.email == "test@example.com"))
+        assert user is not None
+        assert user.password_hash.startswith("scrypt$")
+        assert user.password_hash.split("$")[3] == "5"
+        assert user.password_hash != "a-long-test-password"
+        stored_session = db.query(UserSession).filter_by(user_id=user.id).one()
+        assert stored_session.token_hash == hashlib.sha256(session_token.encode("ascii")).hexdigest()
+        assert stored_session.token_hash != session_token
+    assert client.get("/api/v1/auth/me").json()["id"] == response.json()["id"]
+
+
+def test_auth_jwt_bearer_validation_and_revocation():
+    from app.auth import create_access_token, decode_access_token
+
+    registered = client.post("/api/v1/auth/register", json={"email": "bearer@example.com", "password": "a-long-test-password"})
+    assert registered.status_code == 201
+    body = registered.json()
+    token = body["access_token"]
+    assert body["token_type"] == "bearer"
+    assert len(token.split(".")) == 3
+    assert decode_access_token(token)["sub"] == str(body["id"])
+
+    bearer_client = TestClient(app, headers={"Origin": "http://localhost:3000", "Authorization": f"Bearer {token}"})
+    assert bearer_client.get("/api/v1/auth/me").json()["id"] == body["id"]
+    assert bearer_client.get("/api/v1/restaurants").status_code == 200
+    tampered = token[:-1] + ("a" if token[-1] != "a" else "b")
+    invalid_client = TestClient(app, headers={"Authorization": f"Bearer {tampered}"})
+    assert invalid_client.get("/api/v1/auth/me").status_code == 401
+
+    revoked = bearer_client.post("/api/v1/auth/logout")
+    assert revoked.status_code == 204
+    assert bearer_client.get("/api/v1/auth/me").status_code == 401
+    expired = create_access_token(body["id"], now=datetime.now(timezone.utc) - timedelta(days=15))
+    assert decode_access_token(expired) is None
+
+
+def test_password_change_requires_current_secret_and_revokes_other_sessions():
+    with TestingSession() as db:
+        user = db.scalar(select(User).where(User.email == "suite@example.com"))
+        user_id = user.id
+        db.add(UserSession(token_hash="a" * 64, user_id=user_id, expires_at=datetime.now(timezone.utc) + timedelta(days=2)))
+        db.commit()
+    invalid = client.post("/api/v1/auth/password", json={"current_password": "incorrect-password", "new_password": "replacement-password-123"})
+    assert invalid.status_code == 400
+    changed = client.post("/api/v1/auth/password", json={"current_password": "suite-test-password-123", "new_password": "replacement-password-123"})
+    assert changed.status_code == 204
+    assert client.get("/api/v1/auth/me").status_code == 200
+    with TestingSession() as db:
+        assert db.query(UserSession).filter(UserSession.user_id == user_id).count() == 1
+    client.post("/api/v1/auth/logout")
+    old_login = client.post("/api/v1/auth/login", json={"email": "suite@example.com", "password": "suite-test-password-123"})
+    new_login = client.post("/api/v1/auth/login", json={"email": "suite@example.com", "password": "replacement-password-123"})
+    assert old_login.status_code == 401
+    assert new_login.status_code == 200
+def test_auth_registration_rejects_duplicate_email_and_weak_password():
+    payload = {"email": "person@example.com", "password": "a-long-test-password"}
+    assert client.post("/api/v1/auth/register", json=payload).status_code == 201
+    assert client.post("/api/v1/auth/register", json={**payload, "email": "PERSON@example.com"}).status_code == 409
+    assert client.post("/api/v1/auth/register", json={"email": "person2@example.com", "password": "short"}).status_code == 422
+
+def test_auth_login_sets_session_and_invalid_credentials_are_rejected():
+    password = "another-long-test-password"
+    assert client.post("/api/v1/auth/register", json={"email": "login@example.com", "password": password}).status_code == 201
+    client.post("/api/v1/auth/logout")
+    response = client.post("/api/v1/auth/login", json={"email": "LOGIN@example.com", "password": password})
+    assert response.status_code == 200
+    assert response.json()["email"] == "login@example.com"
+    assert "restaurantai_session=" in response.headers["set-cookie"]
+    assert client.post("/api/v1/auth/login", json={"email": "login@example.com", "password": "wrong-long-password"}).status_code == 401
+    assert client.post("/api/v1/auth/login", json={"email": "missing@example.com", "password": password}).status_code == 401
+
+def test_auth_current_user_is_protected_and_logout_revokes_session():
+    assert client.get("/api/v1/auth/me").status_code == 401
+    registered = client.post("/api/v1/auth/register", json={"email": "logout@example.com", "password": "another-long-test-password"})
+    assert client.get("/api/v1/auth/me").status_code == 200
+    assert client.post("/api/v1/auth/logout").status_code == 204
+    assert client.get("/api/v1/auth/me").status_code == 401
+    with TestingSession() as db:
+        assert db.query(UserSession).filter_by(user_id=registered.json()["id"]).count() == 0
+
+def test_auth_expired_session_is_rejected_and_cleaned_up(monkeypatch):
+    response = client.post("/api/v1/auth/register", json={"email": "expired@example.com", "password": "another-long-test-password"})
+    assert response.status_code == 201
+    with TestingSession() as db:
+        session = db.query(UserSession).filter_by(user_id=response.json()["id"]).one()
+        session.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.add(UserSession(token_hash="f" * 64, user_id=response.json()["id"], expires_at=datetime.now(timezone.utc) - timedelta(seconds=2)))
+        db.commit()
+    import app.auth as auth_module
+    monkeypatch.setattr(auth_module, "_last_session_cleanup", 0.0)
+    assert client.get("/api/v1/auth/me").status_code == 401
+    with TestingSession() as db:
+        assert db.query(UserSession).filter_by(user_id=response.json()["id"]).count() == 0
+
+def test_auth_invalid_cookie_logout_clears_cookie():
+    client.cookies.set(SESSION_COOKIE, "not-a-valid-session-token")
+    response = client.post("/api/v1/auth/logout")
+    assert response.status_code == 204
+    assert "max-age=0" in response.headers["set-cookie"].lower()
+    assert f"{SESSION_COOKIE}=" in response.headers["set-cookie"]
+
+def test_auth_production_cookie_is_secure_and_invalid_config_fails(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("AUTH_COOKIE_SECURE", raising=False)
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-production-secret-that-is-long-enough-32")
+    assert cookie_settings() == {"secure": True, "samesite": "lax"}
+    response = client.post("/api/v1/auth/register", json={"email": "secure@example.com", "password": "another-long-test-password"})
+    assert response.status_code == 201
+    assert "secure" in response.headers["set-cookie"].lower()
+    monkeypatch.setenv("AUTH_COOKIE_SECURE", "false")
+    with pytest.raises(RuntimeError, match="must be enabled"):
+        cookie_settings()
+    monkeypatch.delenv("AUTH_COOKIE_SECURE", raising=False)
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    from app.auth import jwt_secret
+    with pytest.raises(RuntimeError, match="JWT_SECRET_KEY must be configured"):
+        jwt_secret()
+    monkeypatch.setenv("JWT_SECRET_KEY", "replace-with-a-random-secret-at-least-32-characters-long")
+    with pytest.raises(RuntimeError, match="Replace the development/example"):
+        jwt_secret()
+
+def test_auth_rate_limits_registration_and_login(monkeypatch):
+    for index in range(5):
+        response = client.post("/api/v1/auth/register", json={"email": f"limited{index}@example.com", "password": "another-long-test-password"})
+        assert response.status_code == 201
+    blocked_registration = client.post("/api/v1/auth/register", json={"email": "limited6@example.com", "password": "another-long-test-password"})
+    assert blocked_registration.status_code == 429
+    assert "retry-after" in blocked_registration.headers
+
+    auth_rate_limiter.clear()
+    with TestingSession() as db:
+        db.add(User(email="rate-login@example.com", password_hash=hash_password("another-long-test-password")))
+        db.commit()
+    monkeypatch.setattr("app.api.auth.verify_password", lambda password, encoded: False)
+    for _ in range(10):
+        assert client.post("/api/v1/auth/login", json={"email": "rate-login@example.com", "password": "another-long-test-password"}).status_code == 401
+    assert client.post("/api/v1/auth/login", json={"email": "rate-login@example.com", "password": "another-long-test-password"}).status_code == 429
+
+def test_auth_rejects_untrusted_origin_and_missing_origin_for_auth_entrypoints():
+    payload = {"email": "csrf@example.com", "password": "another-long-test-password"}
+    assert client.post("/api/v1/auth/register", json=payload, headers={"Origin": "https://attacker.example"}).status_code == 403
+    without_origin = TestClient(app)
+    assert without_origin.post("/api/v1/auth/register", json=payload).status_code == 403
+    assert without_origin.post("/api/v1/auth/register", json=payload, headers={"Referer": "http://localhost:3000/register"}).status_code == 201
+
+def test_auth_csrf_origin_guard_and_credentialed_cors():
+    registered = client.post("/api/v1/auth/register", json={"email": "origin@example.com", "password": "another-long-test-password"})
+    assert registered.status_code == 201
+    protected_write = {"name": "Origin Kitchen"}
+    denied = client.post("/api/v1/restaurants", json=protected_write, headers={"Origin": "https://attacker.example"})
+    assert denied.status_code == 403
+    without_origin = TestClient(app)
+    without_origin.cookies.update(client.cookies)
+    assert without_origin.post("/api/v1/restaurants", json=protected_write).status_code == 403
+    allowed = client.post("/api/v1/restaurants", json=protected_write, headers={"Origin": "http://localhost:3000"})
+    assert allowed.status_code == 201
+    preflight = client.options("/api/v1/restaurants", headers={
+        "Origin": "http://localhost:3000",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type,authorization",
+    })
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert preflight.headers["access-control-allow-credentials"] == "true"
+    assert "POST" in preflight.headers["access-control-allow-methods"]
+    assert "authorization" in preflight.headers["access-control-allow-headers"].lower()
+
+def test_auth_legacy_scrypt_hash_is_accepted_then_rehashed(monkeypatch):
+    import app.auth as auth_module
+    password = "legacy-long-test-password"
+    monkeypatch.setattr(auth_module, "SCRYPT_P", 1)
+    legacy_hash = auth_module.hash_password(password)
+    monkeypatch.setattr(auth_module, "SCRYPT_P", 5)
+    assert auth_module.verify_password(password, legacy_hash)
+    assert auth_module.needs_password_rehash(legacy_hash)
+    user = User(email="legacy@example.com", password_hash=legacy_hash)
+    with TestingSession() as db:
+        db.add(user)
+        db.commit()
+    response = client.post("/api/v1/auth/login", json={"email": "legacy@example.com", "password": password})
+    assert response.status_code == 200
+    with TestingSession() as db:
+        updated = db.scalar(select(User).where(User.email == "legacy@example.com"))
+        assert updated.password_hash.split("$")[3] == "5"
+
+def test_auth_protects_restaurant_campaign_and_dashboard_routes_from_anonymous_users():
+    anonymous = TestClient(app, headers={"Origin": "http://localhost:3000"})
+    assert anonymous.get("/api/v1/restaurants").status_code == 401
+    assert anonymous.get("/api/v1/campaigns").status_code == 401
+    assert anonymous.get("/api/v1/dashboard/summary").status_code == 401
+
+def sample_context():
+    return ({"name":"Milda Kitchen","restaurant_type":"Modern Latvian","location":"Riga","description":"Seasonal Latvian cooking","brand_tone":"warm"}, {"name":"Spring menu","objective":"Increase weekday visits","target_audience":"Riga locals","budget":1200,"start_date":"2026-05-01","end_date":"2026-05-31"})
+
+def test_exactly_eight_agent_definitions_and_mock_outputs():
+    assert len(AGENT_DEFINITIONS) == 8
+    output = MockProvider().generate("Content Creator", AGENT_DEFINITIONS["Content Creator"].system_instructions, {"restaurant":sample_context()[0],"campaign":sample_context()[1]})
+    assert output["cta"] and "Milda Kitchen" in output["copy"]
+
+def test_workflow_coordinates_six_specialists_and_qa():
+    restaurant, campaign = sample_context()
+    result = run_campaign(restaurant, campaign, MockProvider())
+    assert len(SPECIALIST_ORDER) == 6
+    assert set(result["outputs"]) == set(SPECIALIST_ORDER + ["Quality Assurance", "Project Manager"])
+    assert result["progress"][0]["agent"] == "Project Manager"
+    assert result["progress"][0]["status"] == "completed"
+    assert result["progress"][-1]["agent"] == "Project Manager"
+    assert result["qa_feedback"]["approved"] is True
+    assert result["provider"] == result["mode"] == "mock"
+    assert len(result["progress"]) == 9
+    assert set(result["outputs"]) == {"Market Research", "Marketing Strategist", "Content Creator", "SEO", "Social Media", "Analytics", "Quality Assurance", "Project Manager"}
+
+
+def test_workflow_resume_retries_failed_agent_skips_saved_work_and_orders_qa(monkeypatch):
+    delegate = MockProvider()
+    restaurant, campaign = sample_context()
+    class FailOnceProvider:
+        name = "mock"
+        mode = "mock"
+        def __init__(self):
+            self.failed = False
+            self.calls = []
+        def generate(self, agent, system_instructions, context):
+            self.calls.append(agent)
+            if agent == "Marketing Strategist" and not self.failed:
+                self.failed = True
+                raise RuntimeError("temporary mock failure")
+            if agent == "Quality Assurance":
+                assert all(name in context["agent_outputs"] for name in SPECIALIST_ORDER)
+            if agent == "Project Manager":
+                assert all(name in context["agent_outputs"] for name in SPECIALIST_ORDER)
+                assert "Quality Assurance" in context["agent_outputs"]
+            return delegate.generate(agent, system_instructions, context)
+
+    provider = FailOnceProvider()
+    with pytest.raises(CampaignRunError) as failed:
+        run_campaign(restaurant, campaign, provider)
+    saved_market_research = failed.value.outputs["Market Research"]
+    assert provider.calls == ["Market Research", "Marketing Strategist"]
+
+    result = run_campaign(
+        restaurant,
+        campaign,
+        provider,
+        resume_outputs=failed.value.outputs,
+        prior_progress=failed.value.progress,
+        retry_failed_agent=True,
+    )
+
+    assert provider.calls[2:] == ["Marketing Strategist", *SPECIALIST_ORDER[2:], "Quality Assurance", "Project Manager"]
+    assert result["outputs"]["Market Research"] == saved_market_research
+    assert result["status"] == "completed"
+    assert any(step["status"] == "retry_requested" for step in result["progress"])
+
+
+def test_workflow_checkpoints_each_saved_agent_output():
+    restaurant, campaign = sample_context()
+    checkpoints = []
+    result = run_campaign(restaurant, campaign, MockProvider(), on_checkpoint=lambda outputs, progress: checkpoints.append((outputs, progress)))
+    assert len(checkpoints) == 17
+    assert [len(checkpoints[i][0]) for i in range(1, len(checkpoints), 2)] == list(range(1, 9))
+    assert checkpoints[-1][0] == result["outputs"]
+
+def test_provider_defaults_to_mock_without_key_and_selects_openai_with_key(monkeypatch):
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    assert isinstance(get_provider(), MockProvider)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-secret")
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+    provider = get_provider()
+    assert isinstance(provider, OpenAIProvider)
+    assert provider.model == "test-model"
+    assert provider.api_key == "test-secret"
+
+def test_provider_auto_selects_gemini_only_when_it_is_the_only_key(monkeypatch):
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-secret")
+    assert isinstance(get_provider(), GeminiProvider)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-secret")
+    assert isinstance(get_provider(), MockProvider), "Ambiguous credentials require explicit AI_PROVIDER selection."
+
+def test_explicit_openai_without_key_returns_configuration_error(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "openai")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+        get_provider()
+
+def test_gemini_provider_configuration_and_model_default(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    provider = get_provider()
+    assert isinstance(provider, GeminiProvider)
+    assert provider.name == "gemini" and provider.mode == "live"
+    assert provider.model == "gemini-3.8-flash"
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test-model")
+    assert get_provider().model == "gemini-test-model"
+
+def test_explicit_gemini_without_key_returns_configuration_error(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        get_provider()
+
+def test_openai_provider_parses_structured_response_without_network(monkeypatch):
+    import app.agents.providers as providers
+    captured = {}
+    class Response:
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"choices": [{"message": {"content": '{"primary_keyword":"cafe in Riga"}'}}]}
+    def fake_post(url, **kwargs):
+        captured.update({"url": url, **kwargs})
+        return Response()
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    provider = OpenAIProvider("server-secret", "test-model")
+    output = provider.generate("SEO", "Create local SEO", {"campaign": {"objective": "More visits"}})
+    assert output["primary_keyword"] == "cafe in Riga"
+    assert captured["url"] == "https://api.openai.com/v1/chat/completions"
+    assert captured["json"]["model"] == "test-model"
+    assert captured["json"]["response_format"] == {"type": "json_object"}
+    assert captured["timeout"] == 60
+    assert captured["headers"]["Authorization"] == "Bearer server-secret"
+    assert "More visits" in captured["json"]["messages"][1]["content"]
+
+@pytest.mark.parametrize(("status_code", "error", "category"), [
+    (401, {"code": "invalid_api_key", "type": "invalid_request_error", "message": "Incorrect API key provided: sk-proj-test-secret-123456789"}, "authentication"),
+    (429, {"code": "insufficient_quota", "type": "insufficient_quota", "message": "You exceeded your current quota."}, "quota"),
+    (429, {"code": "rate_limit_exceeded", "type": "rate_limit_error", "message": "Please retry after a short wait."}, "rate_limit"),
+    (404, {"code": "model_not_found", "type": "invalid_request_error", "message": "The requested model was not found."}, "invalid_model"),
+    (503, {"code": "server_error", "type": "api_error", "message": "The provider is temporarily unavailable."}, "temporary"),
+])
+def test_openai_provider_classifies_and_safely_logs_failures(monkeypatch, caplog, status_code, error, category):
+    import app.agents.providers as providers
+    api_key = "sk-proj-test-secret-123456789"
+    response = httpx.Response(
+        status_code,
+        json={"error": error},
+        request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+    )
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: response)
+    with pytest.raises(OpenAIProviderError) as raised:
+        OpenAIProvider(api_key, "test-model").generate("SEO", "Create local SEO", {"campaign": {}})
+
+    failure = raised.value
+    assert failure.category == category
+    assert failure.status_code == status_code
+    assert failure.error_code == error["code"]
+    assert failure.error_type == error["type"]
+    assert f"status={status_code}" in caplog.text
+    assert f"error_code={error['code']}" in caplog.text
+    assert f"error_type={error['type']}" in caplog.text
+    assert api_key not in caplog.text
+    assert "Authorization" not in caplog.text
+    assert failure.public_message not in caplog.text
+
+def test_provider_log_redacts_bearer_and_api_key_patterns(monkeypatch, caplog):
+    import app.agents.providers as providers
+    api_key = "sk-proj-test-secret-123456789"
+    response = httpx.Response(
+        401,
+        json={"error": {"code": "invalid_api_key", "type": "authentication_error", "message": f"Rejected Bearer {api_key}"}},
+        request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+    )
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: response)
+    with pytest.raises(OpenAIProviderError):
+        OpenAIProvider(api_key, "test-model").generate("SEO", "Create local SEO", {})
+    assert api_key not in caplog.text
+    assert "Bearer [REDACTED]" in caplog.text
+
+def test_openai_timeout_is_safely_classified_and_logged(monkeypatch, caplog):
+    import app.agents.providers as providers
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: (_ for _ in ()).throw(httpx.ReadTimeout("read timed out")))
+    with pytest.raises(OpenAIProviderError) as raised:
+        OpenAIProvider("server-secret", "test-model").generate("SEO", "Create local SEO", {})
+    assert raised.value.category == "temporary"
+    assert raised.value.status_code is None
+    assert "status=none" in caplog.text
+    assert "error_code=timeout" in caplog.text
+    assert "error_type=ReadTimeout" in caplog.text
+    assert "server-secret" not in caplog.text
+
+
+def _gemini_success_response(output):
+    return httpx.Response(
+        200,
+        json={"candidates": [{"content": {"parts": [{"text": json.dumps(output)}]}}]},
+        request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"),
+    )
+
+
+@pytest.mark.parametrize("api_key", [
+    "AIzaSyTestKeyNotReal1234567890",
+    "AQ.ATestKeyNotReal1234567890",
+], ids=["legacy-aiza", "new-aq"])
+def test_gemini_uses_official_generate_content_json_request(monkeypatch, api_key):
+    import app.agents.providers as providers
+    captured = {}
+    output = {"primary_keyword": "cafe in Riga", "supporting_keywords": [], "title_tag": "Cafe", "meta_description": "Visit", "landing_page_slug": "/cafe", "recommendations": []}
+    def fake_post(url, **kwargs):
+        captured.update({"url": url, **kwargs})
+        return _gemini_success_response(output)
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    result = GeminiProvider(api_key, "gemini-2.5-flash").generate("SEO", "Create local SEO", {"campaign": {"objective": "More visits"}})
+    assert result == output
+    assert captured["url"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    assert captured["headers"]["x-goog-api-key"] == api_key
+    assert "key=" not in captured["url"]
+    assert captured["json"]["generationConfig"]["responseMimeType"] == "application/json"
+    assert captured["json"]["systemInstruction"]["parts"][0]["text"].startswith("Create local SEO")
+    assert "More visits" in captured["json"]["contents"][0]["parts"][0]["text"]
+    assert captured["timeout"] == 60
+
+
+def test_gemini_retries_503_then_succeeds_with_exponential_backoff(monkeypatch):
+    import app.agents.providers as providers
+    calls = []
+    delays = []
+    retries = []
+    output = {"primary_keyword": "cafe", "supporting_keywords": [], "title_tag": "Cafe", "meta_description": "Visit", "landing_page_slug": "/cafe", "recommendations": []}
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"error": {"code": 503, "status": "UNAVAILABLE", "message": "Try again."}}, request=httpx.Request("POST", url))
+        return _gemini_success_response(output)
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    monkeypatch.setattr(providers.time, "sleep", delays.append)
+    provider = GeminiProvider("fake-key", "test-model")
+    provider.retry_observer = lambda *event: retries.append(event)
+
+    assert provider.generate("SEO", "Create local SEO", {"campaign": {}}) == output
+    assert len(calls) == 2
+    assert delays == [5]
+    assert retries == [("SEO", 1, 5, 503, "UNAVAILABLE")]
+
+
+def test_gemini_retries_repeated_503_three_times_then_fails(monkeypatch):
+    import app.agents.providers as providers
+    delays = []
+    calls = []
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(503, json={"error": {"code": 503, "status": "UNAVAILABLE", "message": "Try again."}}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    monkeypatch.setattr(providers.time, "sleep", delays.append)
+
+    with pytest.raises(GeminiProviderError) as raised:
+        GeminiProvider("fake-key", "test-model").generate("SEO", "Create local SEO", {})
+
+    assert len(calls) == 4  # initial request plus three retries
+    assert delays == [5, 15, 30]
+    assert raised.value.status_code == 503
+    assert raised.value.error_type == "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 502])
+def test_gemini_retries_each_configured_transient_http_status(monkeypatch, status_code):
+    import app.agents.providers as providers
+    calls = []
+    delays = []
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(status_code, json={"error": {"code": status_code, "status": "RESOURCE_EXHAUSTED" if status_code == 429 else "UNAVAILABLE", "message": "Temporary failure."}}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    monkeypatch.setattr(providers.time, "sleep", delays.append)
+
+    with pytest.raises(GeminiProviderError):
+        GeminiProvider("fake-key", "test-model").generate("SEO", "Create local SEO", {})
+
+    assert len(calls) == 4
+    assert delays == [5, 15, 30]
+
+
+def test_gemini_retries_transient_network_error_then_succeeds(monkeypatch):
+    import app.agents.providers as providers
+    calls = []
+    delays = []
+    output = {"primary_keyword": "cafe", "supporting_keywords": [], "title_tag": "Cafe", "meta_description": "Visit", "landing_page_slug": "/cafe", "recommendations": []}
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise httpx.ConnectError("transient", request=httpx.Request("POST", url))
+        return _gemini_success_response(output)
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    monkeypatch.setattr(providers.time, "sleep", delays.append)
+
+    assert GeminiProvider("fake-key", "test-model").generate("SEO", "Create local SEO", {}) == output
+    assert len(calls) == 2
+    assert delays == [5]
+
+
+@pytest.mark.parametrize("api_key", [
+    "AIzaSyTestSecretNotReal_123456789012345",
+    "AQ.ATestSecretNotReal_123456789012345",
+], ids=["legacy-aiza", "new-aq"])
+def test_gemini_key_is_redacted_from_mocked_provider_errors(monkeypatch, caplog, api_key):
+    import app.agents.providers as providers
+    response = httpx.Response(
+        401,
+        json={"error": {"code": 401, "status": "UNAUTHENTICATED", "message": f"Rejected credential {api_key}"}},
+        request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"),
+    )
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: response)
+
+    with pytest.raises(GeminiProviderError) as raised:
+        GeminiProvider(api_key).generate("SEO", "Create local SEO", {})
+
+    assert api_key not in caplog.text
+    assert api_key not in raised.value.diagnostic_message
+    assert "[REDACTED]" in raised.value.diagnostic_message
+
+
+def test_gemini_runs_all_eight_roles_with_validated_json(monkeypatch):
+    import app.agents.providers as providers
+    fixture_provider = MockProvider()
+    calls = []
+    def fake_post(url, **kwargs):
+        context = json.loads(kwargs["json"]["contents"][0]["parts"][0]["text"])
+        agent = context["agent"]["name"]
+        calls.append(agent)
+        output = fixture_provider.generate(agent, "", context)
+        return _gemini_success_response(output)
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    from app.agents.workflow import run_campaign
+    restaurant, campaign = sample_context()
+    result = run_campaign(restaurant, campaign, GeminiProvider("gemini-test-key"))
+    assert set(result["outputs"]) == set(SPECIALIST_ORDER + ["Quality Assurance", "Project Manager"])
+    assert calls == SPECIALIST_ORDER + ["Quality Assurance", "Project Manager"]
+    assert result["qa_feedback"]["approved"] is True
+    assert result["provider"] == "gemini" and result["mode"] == "live"
+
+
+@pytest.mark.parametrize(("status_code", "error", "category"), [
+    (400, {"code": 400, "status": "INVALID_ARGUMENT", "message": "API key not valid. Please pass a valid API key."}, "authentication"),
+    (400, {"code": 400, "status": "INVALID_ARGUMENT", "message": "Invalid generateContent request format."}, "invalid_request"),
+    (401, {"code": 401, "status": "UNAUTHENTICATED", "message": "Request is unauthenticated."}, "authentication"),
+    (403, {"code": 403, "status": "PERMISSION_DENIED", "message": "Gemini API access is not enabled for this key."}, "permission"),
+    (429, {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for this project.", "details": [{"reason": "QUOTA_EXCEEDED"}]}, "quota"),
+    (429, {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Rate limit exceeded.", "details": [{"reason": "RATE_LIMIT_EXCEEDED"}]}, "rate_limit"),
+    (404, {"code": 404, "status": "NOT_FOUND", "message": "Model gemini-no-such-model was not found."}, "invalid_model"),
+    (503, {"code": 503, "status": "UNAVAILABLE", "message": "Gemini is temporarily unavailable."}, "temporary"),
+])
+def test_gemini_classifies_provider_errors_without_logging_key(monkeypatch, caplog, status_code, error, category):
+    import app.agents.providers as providers
+    monkeypatch.setattr(providers.time, "sleep", lambda _delay: None)
+    calls = []
+    api_key = "AIzaSyTestSecretNotReal_123456789012345"
+    response = httpx.Response(
+        status_code,
+        json={"error": error},
+        request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"),
+    )
+    def fake_post(*args, **kwargs):
+        calls.append(True)
+        return response
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    with pytest.raises(GeminiProviderError) as raised:
+        GeminiProvider(api_key).generate("SEO", "Create local SEO", {})
+    assert raised.value.category == category
+    assert raised.value.status_code == status_code
+    assert f"Gemini request failed status={status_code}" in caplog.text
+    assert f"error_type={error['status']}" in caplog.text
+    assert api_key not in caplog.text
+    assert "x-goog-api-key" not in caplog.text
+    assert len(calls) == (4 if status_code in {429, 503} else 1)
+
+
+def test_gemini_handles_timeout_and_malformed_json_separately(monkeypatch, caplog):
+    import app.agents.providers as providers
+    monkeypatch.setattr(providers.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: (_ for _ in ()).throw(httpx.ReadTimeout("request timed out")))
+    with pytest.raises(GeminiProviderError) as timeout_error:
+        GeminiProvider("gemini-test-key").generate("SEO", "Create local SEO", {})
+    assert timeout_error.value.category == "timeout"
+    assert "Gemini request failed status=none error_code=timeout" in caplog.text
+
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: httpx.Response(
+        200,
+        json={"candidates": [{"content": {"parts": [{"text": "not-json"}]}}]},
+        request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"),
+    ))
+    with pytest.raises(GeminiProviderError) as malformed_error:
+        GeminiProvider("gemini-test-key").generate("SEO", "Create local SEO", {})
+    assert malformed_error.value.category == "malformed_response"
+    assert "error_code=malformed_response" in caplog.text
+
+
+def test_gemini_failed_campaign_is_persisted_and_retryable_with_mocked_api(monkeypatch):
+    import app.agents.providers as providers
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(providers.time, "sleep", lambda _delay: None)
+    request_count = 0
+    fixture_provider = MockProvider()
+    def fake_post(url, **kwargs):
+        nonlocal request_count
+        request_count += 1
+        if request_count <= 4:
+            return httpx.Response(
+                429,
+                json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded.", "details": [{"reason": "QUOTA_EXCEEDED"}]}},
+                request=httpx.Request("POST", url),
+            )
+        context = json.loads(kwargs["json"]["contents"][0]["parts"][0]["text"])
+        agent = context["agent"]["name"]
+        return _gemini_success_response(fixture_provider.generate(agent, "", context))
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Gemini Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Gemini launch", "objective": "Increase local visits", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    failed = client.post("/api/v1/campaigns", json=payload)
+    assert failed.status_code == 502
+    detail = failed.json()["detail"]
+    assert detail["category"] == "quota"
+    saved = client.get(f"/api/v1/campaigns/{detail['campaign_id']}").json()
+    assert saved["status"] == "failed" and saved["provider"] == "gemini"
+    retried = client.post(f"/api/v1/campaigns/{detail['campaign_id']}/retry")
+    assert retried.status_code == 200
+    assert retried.json()["status"] == "completed"
+    assert retried.json()["provider"] == "gemini"
+
+
+@pytest.mark.parametrize(("status_code", "error", "category", "google_status", "google_code"), [
+    (400, {"code": 400, "status": "INVALID_ARGUMENT", "message": "Invalid generateContent request format."}, "invalid_request", "INVALID_ARGUMENT", "400"),
+    (403, {"code": 403, "status": "PERMISSION_DENIED", "message": "Gemini API access is not enabled."}, "permission", "PERMISSION_DENIED", "403"),
+    (404, {"code": 404, "status": "NOT_FOUND", "message": "Model was not found."}, "invalid_model", "NOT_FOUND", "404"),
+    (429, {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded.", "details": [{"reason": "QUOTA_EXCEEDED"}]}, "quota", "RESOURCE_EXHAUSTED", "429"),
+])
+def test_gemini_failure_diagnostics_are_sanitized_and_persisted(
+    monkeypatch, caplog, status_code, error, category, google_status, google_code
+):
+    import app.agents.providers as providers
+    monkeypatch.setattr(providers.time, "sleep", lambda _delay: None)
+    api_key = "AQ.ATestGeminiKeyNotForUse_123456789"
+    if status_code == 403:
+        error["message"] = f"Denied key {api_key}; Bearer another-secret; request audience Nearby diners"
+    response = httpx.Response(
+        status_code,
+        json={"error": error},
+        request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/test-model:generateContent"),
+    )
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: response)
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", api_key)
+    monkeypatch.setenv("GEMINI_MODEL", "test-model")
+
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Diagnostic Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Diagnostic campaign", "objective": "Investigate provider failure", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    failed = client.post("/api/v1/campaigns", json=payload)
+
+    assert failed.status_code == 502
+    detail = failed.json()["detail"]
+    assert detail["category"] == category
+    assert "Gemini" in detail["message"]
+    diagnostic = detail["diagnostic"]
+    assert diagnostic["http_status"] == status_code
+    assert diagnostic["google_status"] == google_status
+    assert diagnostic["google_code"] == google_code
+    assert diagnostic["message"]
+    if status_code == 403:
+        assert "Nearby diners" not in diagnostic["message"]
+    assert api_key not in failed.text and api_key not in caplog.text
+    assert "x-goog-api-key" not in failed.text and "x-goog-api-key" not in caplog.text
+    assert "another-secret" not in failed.text and "Bearer another-secret" not in caplog.text
+
+    campaign_id = detail["campaign_id"]
+    saved = client.get(f"/api/v1/campaigns/{campaign_id}").json()
+    failed_step = next(step for step in saved["workflow_progress"] if step["status"] == "failed")
+    assert failed_step["diagnostic"] == diagnostic
+    assert api_key not in json.dumps(saved["workflow_progress"])
+
+
+@pytest.mark.parametrize("network_error", [httpx.ConnectError, httpx.ReadTimeout], ids=["connect", "timeout"])
+def test_gemini_network_failure_diagnostic_is_sanitized_and_persisted(monkeypatch, network_error):
+    import app.agents.providers as providers
+    monkeypatch.setattr(providers.time, "sleep", lambda _delay: None)
+    api_key = "AQ.ATestGeminiNetworkKeyNotForUse_123456789"
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", api_key)
+    monkeypatch.setenv("GEMINI_MODEL", "test-model")
+    def fail_request(url, **kwargs):
+        raise network_error("connection failed", request=httpx.Request("POST", url))
+    monkeypatch.setattr(providers.httpx, "post", fail_request)
+
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Network Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Network campaign", "objective": "Investigate network failure", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    failed = client.post("/api/v1/campaigns", json=payload)
+
+    assert failed.status_code == 502
+    detail = failed.json()["detail"]
+    assert detail["category"] in {"temporary", "timeout"}
+    assert "could not be reached" in detail["message"].lower() or "timed out" in detail["message"].lower()
+    diagnostic = detail["diagnostic"]
+    assert diagnostic["http_status"] is None
+    assert diagnostic["google_status"] is None and diagnostic["google_code"] is None
+    assert diagnostic["message"]
+    saved = client.get(f"/api/v1/campaigns/{detail['campaign_id']}").json()
+    failed_step = next(step for step in saved["workflow_progress"] if step["status"] == "failed")
+    assert failed_step["diagnostic"] == diagnostic
+    assert api_key not in failed.text and api_key not in json.dumps(saved["workflow_progress"])
+
+@pytest.mark.parametrize(("status_code", "error", "category", "message_part"), [
+    (401, {"code": "invalid_api_key", "type": "authentication_error", "message": "Invalid key."}, "authentication", "authentication failed"),
+    (429, {"code": "insufficient_quota", "type": "insufficient_quota", "message": "Quota exceeded."}, "quota", "billing"),
+    (429, {"code": "rate_limit_exceeded", "type": "rate_limit_error", "message": "Slow down."}, "rate_limit", "rate limit"),
+    (404, {"code": "model_not_found", "type": "invalid_request_error", "message": "Unknown model."}, "invalid_model", "model is unavailable"),
+    (503, {"code": "server_error", "type": "api_error", "message": "Unavailable."}, "temporary", "temporarily unavailable"),
+])
+def test_campaign_api_persists_classified_provider_failures(monkeypatch, status_code, error, category, message_part):
+    import app.agents.providers as providers
+    monkeypatch.setenv("AI_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-secret-key")
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+    response = httpx.Response(
+        status_code,
+        json={"error": error},
+        request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+    )
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: response)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Diagnostic Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Diagnostic launch", "objective": "Increase local visits", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+
+    result = client.post("/api/v1/campaigns", json=payload)
+    assert result.status_code == 502
+    detail = result.json()["detail"]
+    assert detail["category"] == category
+    assert message_part in detail["message"].lower()
+    saved = client.get(f"/api/v1/campaigns/{detail['campaign_id']}").json()
+    assert saved["status"] == "failed"
+    assert saved["provider"] == "openai"
+    assert saved["mode"] == "live"
+    assert saved["workflow_progress"][-1]["status"] == "failed"
+
+def test_workflow_rejects_missing_required_agent_fields():
+    class InvalidProvider:
+        name = "mock"
+        mode = "mock"
+        def generate(self, agent, system_instructions, context):
+            return {}
+    restaurant, campaign = sample_context()
+    with pytest.raises(CampaignRunError, match="Missing required fields") as error:
+        run_campaign(restaurant, campaign, InvalidProvider())
+    assert error.value.agent == "Market Research"
+    assert error.value.progress[-1]["status"] == "failed"
+    assert error.value.outputs == {}
+
+def test_campaign_create_persists_results_and_qa():
+    restaurant = client.post("/api/v1/restaurants", json={"name":"Milda Kitchen","restaurant_type":"Modern Latvian","location":"Riga","description":"Seasonal cooking","brand_tone":"warm"}).json()
+    payload = {"restaurant_id":restaurant["id"],"name":"Spring weekday visits","objective":"Increase weekday visits","target_audience":"Riga locals who enjoy seasonal food","budget":1200,"start_date":"2026-05-01","end_date":"2026-05-31"}
+    created = client.post("/api/v1/campaigns", json=payload)
+    assert created.status_code == 201
+    body = created.json()
+    assert body["mode"] == "mock" and body["provider"] == "mock"
+    assert body["restaurant_name"] == "Milda Kitchen"
+    assert body["qa_feedback"]["checks"]["human_fact_check_required"] is True
+    assert body["run_id"]
+    assert client.get(f"/api/v1/campaigns/{body['id']}").json()["agent_outputs"] == body["agent_outputs"]
+    assert len(client.get("/api/v1/campaigns").json()) == 1
+
+
+def test_campaign_edit_delete_refreshes_account_campaign_metrics():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Editable Kitchen"}).json()
+    original = {"restaurant_id": restaurant["id"], "name": "Original launch", "objective": "Introduce a seasonal dinner menu", "target_audience": "Nearby dinner guests", "budget": 800, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    created = client.post("/api/v1/campaigns", json=original)
+    assert created.status_code == 201
+
+    revised = {**original, "name": "Revised launch", "budget": 1200}
+    updated = client.put(f"/api/v1/campaigns/{created.json()['id']}", json=revised)
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Revised launch"
+    assert updated.json()["budget"] == 1200
+    assert updated.json()["status"] == "draft"
+    assert updated.json()["agent_outputs"] == {}
+    assert [item["name"] for item in client.get("/api/v1/campaigns").json()] == ["Revised launch"]
+    assert client.get("/api/v1/dashboard/summary").json()["total_campaigns"] == 1
+
+    deleted = client.delete(f"/api/v1/campaigns/{created.json()['id']}")
+    assert deleted.status_code == 204
+    assert client.get("/api/v1/campaigns").json() == []
+    assert client.get("/api/v1/dashboard/summary").json()["total_campaigns"] == 0
+
+
+def test_sqlite_foreign_keys_are_enabled_and_restaurant_delete_cascades_campaigns():
+    from app.database import engine as application_engine
+    with application_engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Cascade Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Cascade campaign", "objective": "Verify dependent campaign cleanup", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    created = client.post("/api/v1/campaigns", json=payload).json()
+    assert client.delete(f"/api/v1/restaurants/{restaurant['id']}").status_code == 204
+    with TestingSession() as db:
+        assert db.get(Restaurant, restaurant["id"]) is None
+        assert db.get(Campaign, created["id"]) is None
+
+
+@pytest.mark.parametrize(("provider", "key_name"), [("gemini", "GEMINI_API_KEY"), ("openai", "OPENAI_API_KEY")])
+def test_provider_configuration_failure_is_persisted_as_selected_live_provider(monkeypatch, provider, key_name):
+    restaurant = client.post("/api/v1/restaurants", json={"name": f"{provider} Setup Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": f"{provider} setup failure", "objective": "Keep provider initialization truthful", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    monkeypatch.setenv("AI_PROVIDER", provider)
+    monkeypatch.delenv(key_name, raising=False)
+    failed = client.post("/api/v1/campaigns", json=payload)
+    assert failed.status_code == 503
+    detail = failed.json()["detail"]
+    saved = client.get(f"/api/v1/campaigns/{detail['campaign_id']}").json()
+    assert saved["status"] == "failed"
+    assert saved["provider"] == provider
+    assert saved["mode"] == "live"
+    assert saved["workflow_progress"] == [{"agent": "Provider Configuration", "status": "failed", "error": saved["workflow_progress"][0]["error"]}]
+    assert client.post(f"/api/v1/campaigns/{saved['id']}/retry?failed_agent_only=true").status_code == 409
+
+
+def test_campaign_run_id_targets_exact_campaign_and_changes_on_retry():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Run ID Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Same campaign name", "objective": "Distinguish repeated campaign runs", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    run_id = "cfd2eaf3-3a6d-4f13-8b51-84039cd322f4"
+    first = client.post("/api/v1/campaigns", json=payload, headers={"X-Campaign-Run-Id": run_id}).json()
+    second = client.post("/api/v1/campaigns", json=payload).json()
+    assert first["run_id"] == run_id
+    assert second["run_id"] != run_id
+    assert client.get(f"/api/v1/campaigns/runs/{run_id}").json()["id"] == first["id"]
+    assert client.get(f"/api/v1/campaigns/runs/{second['run_id']}").json()["id"] == second["id"]
+
+
+def test_dashboard_metrics_are_database_derived():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Dashboard Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Dashboard campaign", "objective": "Count database backed campaign metrics", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    client.post("/api/v1/campaigns", json=payload)
+    summary = client.get("/api/v1/dashboard/summary").json()
+    assert summary["total_restaurants"] == 1
+    assert summary["total_campaigns"] == 1
+    assert summary["campaigns_this_month"] == 1
+    assert summary["active_campaigns"] == 0
+    assert summary["awaiting_approval"] == 1
+    assert summary["approval_rate"] is None
+    assert summary["campaign_growth"] is None
+    assert summary["activity"][0]["title"] == "Dashboard campaign"
+    assert len(summary["campaign_activity"]) == 30
+    assert sum(point["campaigns"] for point in summary["campaign_activity"]) == 1
+
+
+def test_ai_provider_status_reports_configuration_without_exposing_credentials(monkeypatch):
+    from app.agents.providers import provider_configuration
+
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_MODEL", "test-model")
+    monkeypatch.setenv("GEMINI_API_KEY", "private-test-credential")
+    configured = client.get("/api/v1/dashboard/ai-provider")
+    assert configured.status_code == 200
+    assert configured.json() == {
+        "provider": "gemini", "mode": "live", "model": "test-model",
+        "configured": True, "credential_required": True,
+    }
+    assert "private-test-credential" not in configured.text
+
+    monkeypatch.delenv("GEMINI_API_KEY")
+    missing = client.get("/api/v1/dashboard/ai-provider")
+    assert missing.status_code == 200
+    assert missing.json()["configured"] is False
+    assert missing.json()["provider"] == "gemini"
+
+    monkeypatch.setenv("AI_PROVIDER", "mock")
+    mock_status = provider_configuration()
+    assert mock_status["provider"] == "mock"
+    assert mock_status["configured"] is True
+    assert mock_status["credential_required"] is False
+
+def test_campaign_rejects_missing_restaurant_and_bad_dates():
+    payload = {"restaurant_id":999,"name":"Summer launch","objective":"Increase visits this summer","target_audience":"Local families","budget":2000,"start_date":"2026-06-01","end_date":"2026-05-01"}
+    assert client.post("/api/v1/campaigns", json=payload).status_code == 422
+    payload["end_date"] = "2026-06-30"
+    assert client.post("/api/v1/campaigns", json=payload).status_code == 404
+
+def test_campaign_failure_is_saved_and_retryable(monkeypatch):
+    restaurant = client.post("/api/v1/restaurants", json={"name":"Retry Kitchen"}).json()
+    payload = {"restaurant_id":restaurant["id"],"name":"Retry launch","objective":"Increase local visits","target_audience":"Nearby diners","budget":500,"start_date":"2026-06-01","end_date":"2026-06-30"}
+    from app.api import campaigns as campaigns_api
+    def fail(*args, **kwargs):
+        raise CampaignRunError("SEO", "The AI provider timed out. Retry the campaign.", [{"agent":"SEO","status":"failed","error":"The AI provider timed out. Retry the campaign."}], {"Market Research":{"local_context":"partial"}}, "openai", "live")
+    monkeypatch.setattr(campaigns_api, "run_campaign", fail)
+    response = client.post("/api/v1/campaigns", json=payload)
+    assert response.status_code == 502
+    failure = response.json()["detail"]
+    assert failure["failed_agent"] == "SEO"
+    saved = client.get(f"/api/v1/campaigns/{failure['campaign_id']}").json()
+    assert saved["status"] == "failed"
+    assert saved["agent_outputs"]["Market Research"]["local_context"] == "partial"
+    assert saved["workflow_progress"][0]["status"] == "failed"
+    monkeypatch.setattr(campaigns_api, "run_campaign", run_campaign)
+    retried = client.post(f"/api/v1/campaigns/{failure['campaign_id']}/retry")
+    assert retried.status_code == 200
+    assert retried.json()["status"] == "completed"
+    assert retried.json()["provider"] == "mock"
+    assert retried.json()["run_id"] != saved["run_id"]
+
+
+def test_unexpected_campaign_exception_returns_safe_json_and_saves_failure(monkeypatch):
+    from app.api import campaigns as campaigns_api
+
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Unexpected Error Kitchen"}).json()
+    payload = {
+        "restaurant_id": restaurant["id"], "name": "Unexpected error campaign",
+        "objective": "Keep campaign failures readable", "target_audience": "Nearby diners",
+        "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30",
+    }
+    secret = "private-provider-key-do-not-return"
+
+    def fail_unexpectedly(*_args, **_kwargs):
+        raise KeyError(secret)
+
+    monkeypatch.setattr(campaigns_api, "run_campaign", fail_unexpectedly)
+    response = client.post("/api/v1/campaigns", json=payload)
+
+    assert response.status_code == 502
+    assert response.headers["content-type"].startswith("application/json")
+    detail = response.json()["detail"]
+    assert detail["code"] == "campaign_execution_failed"
+    assert detail["failed_agent"] == "Campaign Execution"
+    assert secret not in response.text
+    saved = client.get(f"/api/v1/campaigns/{detail['campaign_id']}").json()
+    assert saved["status"] == "failed"
+    assert saved["workflow_progress"][0]["status"] == "failed"
+
+
+def test_unhandled_backend_error_returns_json_without_exception_text():
+    from fastapi.testclient import TestClient as IsolatedTestClient
+
+    path = "/_test/unhandled-error-regression"
+
+    def explode():
+        raise RuntimeError("private-provider-key-do-not-return")
+
+    app.add_api_route(path, explode, methods=["GET"])
+    try:
+        response = IsolatedTestClient(app, raise_server_exceptions=False).get(path)
+    finally:
+        app.router.routes[:] = [route for route in app.router.routes if getattr(route, "path", None) != path]
+
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"detail": {"code": "internal_error", "message": "An unexpected server error occurred."}}
+    assert "private-provider-key-do-not-return" not in response.text
+
+
+def test_retry_failed_agent_only_reruns_project_manager_after_saved_qa(monkeypatch):
+    from app.agents import workflow
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Saved QA Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Manager recovery", "objective": "Recover campaign summary", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    completed = client.post("/api/v1/campaigns", json=payload).json()
+    saved_outputs = dict(completed["agent_outputs"])
+    saved_outputs.pop("Project Manager")
+    with TestingSession() as db:
+        row = db.get(Campaign, completed["id"])
+        row.status = "failed"
+        row.agent_outputs = saved_outputs
+        row.workflow_progress = [*row.workflow_progress[:-1], {"agent": "Project Manager", "status": "failed", "error": "Summary step failed."}]
+        row.run_started_at = None
+        db.commit()
+
+    class TrackingProvider:
+        name = "mock"
+        mode = "mock"
+        calls = []
+        def generate(self, agent, system_instructions, context):
+            self.calls.append(agent)
+            assert "Quality Assurance" in context["agent_outputs"]
+            return MockProvider().generate(agent, system_instructions, context)
+    provider = TrackingProvider()
+    monkeypatch.setattr(workflow, "get_provider", lambda: provider)
+
+    retried = client.post(f"/api/v1/campaigns/{completed['id']}/retry?failed_agent_only=true")
+
+    assert retried.status_code == 200
+    assert retried.json()["status"] == "completed"
+    assert provider.calls == ["Project Manager"]
+    for name, output in saved_outputs.items():
+        assert retried.json()["agent_outputs"][name] == output
+
+
+def test_retry_claim_blocks_active_duplicate_and_completed_retry_is_idempotent(monkeypatch):
+    from app.api import campaigns as campaigns_api
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Idempotent Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Idempotent campaign", "objective": "Avoid duplicate workflow work", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    completed = client.post("/api/v1/campaigns", json=payload).json()
+    with TestingSession() as db:
+        row = db.get(Campaign, completed["id"])
+        row.status = "running"
+        row.run_started_at = datetime.now(timezone.utc)
+        db.commit()
+    monkeypatch.setattr(campaigns_api, "run_campaign", lambda *args, **kwargs: pytest.fail("An active campaign must not be run twice."))
+
+    duplicate = client.post(f"/api/v1/campaigns/{completed['id']}/retry")
+    assert duplicate.status_code == 409
+
+    with TestingSession() as db:
+        row = db.get(Campaign, completed["id"])
+        row.status = "completed"
+        row.run_started_at = None
+        db.commit()
+    repeated = client.post(f"/api/v1/campaigns/{completed['id']}/retry")
+    assert repeated.status_code == 200
+    assert repeated.json()["status"] == "completed"
+
+
+def test_retry_recovers_stale_running_campaign_from_checkpoints(monkeypatch):
+    from app.agents import workflow
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Restart Kitchen"}).json()
+    payload = {"restaurant_id": restaurant["id"], "name": "Restart recovery", "objective": "Resume after server restart", "target_audience": "Nearby diners", "budget": 500, "start_date": "2026-06-01", "end_date": "2026-06-30"}
+    completed = client.post("/api/v1/campaigns", json=payload).json()
+    saved_outputs = {name: completed["agent_outputs"][name] for name in SPECIALIST_ORDER[:2]}
+    class TrackingProvider:
+        name = "mock"
+        mode = "mock"
+        calls = []
+        def generate(self, agent, system_instructions, context):
+            self.calls.append(agent)
+            return MockProvider().generate(agent, system_instructions, context)
+    provider = TrackingProvider()
+    monkeypatch.setattr(workflow, "get_provider", lambda: provider)
+    with TestingSession() as db:
+        row = db.get(Campaign, completed["id"])
+        row.status = "running"
+        row.run_started_at = datetime.now(timezone.utc) - timedelta(minutes=16)
+        row.agent_outputs = saved_outputs
+        row.workflow_progress = [
+            {"agent": "Project Manager", "status": "completed"},
+            {"agent": SPECIALIST_ORDER[0], "status": "completed"},
+            {"agent": SPECIALIST_ORDER[1], "status": "completed"},
+            {"agent": SPECIALIST_ORDER[2], "status": "running"},
+        ]
+        db.commit()
+
+    recovered = client.post(f"/api/v1/campaigns/{completed['id']}/retry")
+
+    assert recovered.status_code == 200
+    assert recovered.json()["status"] == "completed"
+    assert provider.calls == [*SPECIALIST_ORDER[2:], "Quality Assurance", "Project Manager"]
+    for name, output in saved_outputs.items():
+        assert recovered.json()["agent_outputs"][name] == output

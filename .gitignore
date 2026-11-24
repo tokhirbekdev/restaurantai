@@ -1,0 +1,22 @@
+node_modules/
+.next/
+.venv/
+uv-cache/
+**/.uv-cache/
+tmp-uv-cache/
+venv/
+__pycache__/
+*.py[cod]
+.env*
+!.env.example
+*.db
+*.sqlite3
+coverage/
+dist/
+
+# Local generated files
+/backend/uploads/
+/backend/backups/
+/frontend/tsconfig.tsbuildinfo
+/data/
+*.tsbuildinfo
