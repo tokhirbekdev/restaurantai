@@ -1,6 +1,7 @@
 node_modules/
 .next/
 .venv/
+**/.pytest_cache/
 uv-cache/
 **/.uv-cache/
 tmp-uv-cache/
@@ -10,13 +11,30 @@ __pycache__/
 .env*
 !.env.example
 *.db
+*.db-*
+*.sqlite
 *.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.db-journal
+*.sqlite-journal
+*.sqlite3-journal
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.bak
+*.backup
+*.dump
+.coverage*
 coverage/
 dist/
 
 # Local generated files
 /backend/uploads/
-/backend/backups/
+**/backups/
+**/backup/
 /frontend/tsconfig.tsbuildinfo
 /data/
 *.tsbuildinfo

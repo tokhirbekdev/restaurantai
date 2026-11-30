@@ -8,12 +8,12 @@ from app.database import get_db
 from app.models.restaurant import AgentExecution, Campaign, Reservation, Restaurant, Review, SocialPost
 from app.models.user import User
 from app.agents.providers import get_provider
+from app.api.workforce import accessible_restaurant_ids, restaurant_scope
 
 router = APIRouter(tags=["reviews, reservations, analytics"])
 
-def restaurant_owned(db, rid, user):
-    row = db.scalar(select(Restaurant).where(Restaurant.id == rid, Restaurant.owner_user_id == user.id))
-    if row is None: raise HTTPException(404, "Restaurant not found")
+def restaurant_owned(db, rid, user, permission="operations.view"):
+    row, _ = restaurant_scope(db, rid, user, permission)
     return row
 
 class ReviewIn(BaseModel):
@@ -49,25 +49,28 @@ def reservation_data(row):
 
 @router.get("/reviews")
 def list_reviews(restaurant_id: int | None = None, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    q = select(Review).where(Review.owner_user_id == user.id)
-    if restaurant_id is not None: restaurant_owned(db, restaurant_id, user); q = q.where(Review.restaurant_id == restaurant_id)
+    ids = [restaurant_id] if restaurant_id is not None else accessible_restaurant_ids(db, user, "operations.view")
+    if restaurant_id is not None: restaurant_owned(db, restaurant_id, user, "operations.view")
+    q = select(Review).where(Review.restaurant_id.in_(ids))
     return [review_data(r) for r in db.scalars(q.order_by(Review.created_at.desc())).all()]
 
 @router.post("/reviews", status_code=201)
 def create_review(payload: ReviewIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    restaurant_owned(db, payload.restaurant_id, user)
+    restaurant_owned(db, payload.restaurant_id, user, "operations.manage")
     row = Review(**payload.model_dump(), owner_user_id=user.id); db.add(row); db.commit(); db.refresh(row); return review_data(row)
 
 @router.put("/reviews/{review_id}/response")
 def respond_review(review_id: int, payload: ReviewResponse, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(Review).where(Review.id == review_id, Review.owner_user_id == user.id))
+    row = db.get(Review, review_id)
     if row is None: raise HTTPException(404, "Review not found")
+    restaurant_owned(db, row.restaurant_id, user, "operations.manage")
     row.response = payload.response; row.responded_at = datetime.now(timezone.utc); db.commit(); db.refresh(row); return review_data(row)
 
 @router.post("/reviews/{review_id}/suggest-response")
 def suggest_review_response(review_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(Review).where(Review.id == review_id, Review.owner_user_id == user.id))
+    row = db.get(Review, review_id)
     if row is None: raise HTTPException(404, "Review not found")
+    restaurant_owned(db, row.restaurant_id, user, "ai.execute")
     restaurant = restaurant_owned(db, row.restaurant_id, user)
     try:
         provider = get_provider()
@@ -80,57 +83,63 @@ def suggest_review_response(review_id: int, db: Session = Depends(get_db), user:
 
 @router.delete("/reviews/{review_id}", status_code=204)
 def delete_review(review_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(Review).where(Review.id == review_id, Review.owner_user_id == user.id))
+    row = db.get(Review, review_id)
     if row is None: raise HTTPException(404, "Review not found")
+    restaurant_owned(db, row.restaurant_id, user, "operations.manage")
     db.delete(row); db.commit(); return Response(status_code=204)
 
 @router.get("/reservations")
 def list_reservations(restaurant_id: int | None = None, status: str | None = None, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    q = select(Reservation).where(Reservation.owner_user_id == user.id)
-    if restaurant_id is not None: restaurant_owned(db, restaurant_id, user); q = q.where(Reservation.restaurant_id == restaurant_id)
+    ids = [restaurant_id] if restaurant_id is not None else accessible_restaurant_ids(db, user, "operations.view")
+    if restaurant_id is not None: restaurant_owned(db, restaurant_id, user, "operations.view")
+    q = select(Reservation).where(Reservation.restaurant_id.in_(ids))
     if status: q = q.where(Reservation.status == status)
     return [reservation_data(r) for r in db.scalars(q.order_by(Reservation.starts_at)).all()]
 
 @router.post("/reservations", status_code=201)
 def create_reservation(payload: ReservationIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    restaurant_owned(db, payload.restaurant_id, user)
+    restaurant_owned(db, payload.restaurant_id, user, "operations.manage")
     starts = payload.starts_at
     if starts.tzinfo is None: starts = starts.replace(tzinfo=timezone.utc)
     row = Reservation(**{**payload.model_dump(), "starts_at": starts}, owner_user_id=user.id); db.add(row); db.commit(); db.refresh(row); return reservation_data(row)
 
 @router.put("/reservations/{reservation_id}")
 def update_reservation(reservation_id: int, payload: ReservationIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(Reservation).where(Reservation.id == reservation_id, Reservation.owner_user_id == user.id))
+    row = db.get(Reservation, reservation_id)
     if row is None: raise HTTPException(404, "Reservation not found")
-    restaurant_owned(db, payload.restaurant_id, user)
+    restaurant_owned(db, row.restaurant_id, user, "operations.manage")
+    if payload.restaurant_id != row.restaurant_id: raise HTTPException(404, "Reservation not found")
     for key, value in payload.model_dump().items(): setattr(row, key, value)
     if row.starts_at.tzinfo is None: row.starts_at = row.starts_at.replace(tzinfo=timezone.utc)
     db.commit(); db.refresh(row); return reservation_data(row)
 
 @router.put("/reservations/{reservation_id}/status")
 def update_reservation_status(reservation_id: int, payload: ReservationStatus, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(Reservation).where(Reservation.id == reservation_id, Reservation.owner_user_id == user.id))
+    row = db.get(Reservation, reservation_id)
     if row is None: raise HTTPException(404, "Reservation not found")
+    restaurant_owned(db, row.restaurant_id, user, "operations.manage")
     row.status = payload.status; db.commit(); db.refresh(row); return reservation_data(row)
 
 @router.delete("/reservations/{reservation_id}", status_code=204)
 def delete_reservation(reservation_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(Reservation).where(Reservation.id == reservation_id, Reservation.owner_user_id == user.id))
+    row = db.get(Reservation, reservation_id)
     if row is None: raise HTTPException(404, "Reservation not found")
+    restaurant_owned(db, row.restaurant_id, user, "operations.manage")
     db.delete(row); db.commit(); return Response(status_code=204)
 
 @router.get("/analytics/summary")
 def analytics_summary(restaurant_id: int | None = None, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    if restaurant_id is not None: restaurant_owned(db, restaurant_id, user)
+    restaurant_ids = [restaurant_id] if restaurant_id is not None else accessible_restaurant_ids(db, user, "reports.view")
+    if restaurant_id is not None: restaurant_owned(db, restaurant_id, user, "reports.view")
     def count(model, *criteria): return db.scalar(select(func.count()).select_from(model).where(*criteria)) or 0
-    campaign_filter = [Campaign.owner_user_id == user.id] + ([Campaign.restaurant_id == restaurant_id] if restaurant_id else [])
-    execution_filter = [AgentExecution.owner_user_id == user.id] + ([AgentExecution.restaurant_id == restaurant_id] if restaurant_id else [])
-    review_filter = [Review.owner_user_id == user.id] + ([Review.restaurant_id == restaurant_id] if restaurant_id else [])
-    social_filter = [SocialPost.owner_user_id == user.id] + ([SocialPost.restaurant_id == restaurant_id] if restaurant_id else [])
+    campaign_filter = [Campaign.restaurant_id.in_(restaurant_ids)]
+    execution_filter = [AgentExecution.restaurant_id.in_(restaurant_ids)]
+    review_filter = [Review.restaurant_id.in_(restaurant_ids)]
+    social_filter = [SocialPost.restaurant_id.in_(restaurant_ids)]
     campaigns = count(Campaign, *campaign_filter)
     approved = count(Campaign, *campaign_filter, Campaign.approval_status == "approved")
     rejected = count(Campaign, *campaign_filter, Campaign.approval_status == "rejected")
-    return {"restaurants": 1 if restaurant_id else count(Restaurant, Restaurant.owner_user_id == user.id), "campaigns": campaigns,
+    return {"restaurants": 1 if restaurant_id else count(Restaurant, Restaurant.id.in_(restaurant_ids)), "campaigns": campaigns,
             "active_campaigns": count(Campaign, *campaign_filter, Campaign.status == "running"),
             "agent_executions": count(AgentExecution, *execution_filter), "agent_failures": count(AgentExecution, *execution_filter, AgentExecution.status == "failed"),
             "approved_campaigns": approved, "rejected_campaigns": rejected, "approval_rate": round(approved/(approved+rejected)*100, 1) if approved+rejected else None,

@@ -48,11 +48,16 @@ auth_rate_limiter = AuthRateLimiter()
 
 
 def allowed_origins() -> set[str]:
-    return {
+    origins = {
         origin.strip().rstrip("/")
         for origin in os.getenv("FRONTEND_ORIGIN", "http://localhost:3000,http://127.0.0.1:3000").split(",")
         if origin.strip()
     }
+    # Local Next.js development may be opened through either loopback hostname.
+    # Keep these exact origins out of production, even when FRONTEND_ORIGIN is set.
+    if os.getenv("APP_ENV", "development").strip().lower() in {"dev", "development", "local", "test"}:
+        origins.update({"http://localhost:3000", "http://127.0.0.1:3000"})
+    return origins
 
 
 def _origin_from_referer(referer: str | None) -> str | None:

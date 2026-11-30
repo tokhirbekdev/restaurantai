@@ -1,17 +1,18 @@
 import logging
 import os
+import posixpath
 import re
 import time
 import traceback
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import threading
 
-from app.api import approvals, auth, campaigns, dashboard, restaurants, menus, social, uploads, agents, operations, ai
+from app.api import approvals, auth, campaigns, dashboard, restaurants, menus, social, uploads, agents, operations, ai, workforce, platform
 from app.auth import cookie_settings, get_current_user, jwt_secret
 from app.security import allowed_origins, csrf_origin_guard
 
@@ -91,9 +92,23 @@ app.include_router(uploads.router, prefix="/api/v1")
 app.include_router(agents.router, prefix="/api/v1")
 app.include_router(operations.router, prefix="/api/v1")
 app.include_router(ai.router, prefix="/api/v1")
+app.include_router(workforce.router, prefix="/api/v1")
+app.include_router(platform.router, prefix="/api/v1")
 upload_dir = Path(__file__).resolve().parent.parent / "uploads"
 upload_dir.mkdir(parents=True, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory=upload_dir), name="uploads")
+
+
+class PublicUploads(StaticFiles):
+    async def get_response(self, path: str, scope):
+        # Generated images are served through the owner-checked API endpoint.
+        # Keep the static media mount from bypassing that authorization check.
+        normalized_path = posixpath.normpath(path.replace("\\", "/")).lstrip("/")
+        if normalized_path == "generated-images" or normalized_path.startswith("generated-images/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        return await super().get_response(path, scope)
+
+
+app.mount("/uploads", PublicUploads(directory=upload_dir), name="uploads")
 
 _scheduler_stop = threading.Event()
 _scheduler_thread = None

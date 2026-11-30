@@ -9,6 +9,7 @@ from app.auth import get_current_user
 from app.database import get_db
 from app.models.restaurant import MenuCategory, MenuItem, Restaurant
 from app.models.user import User
+from app.api.workforce import restaurant_scope
 
 router = APIRouter(prefix="/restaurants/{restaurant_id}/menu", tags=["menus"])
 public_router = APIRouter(prefix="/public/restaurants", tags=["public menu"])
@@ -27,10 +28,8 @@ class ItemIn(BaseModel):
     photo_url: str = Field(default="", max_length=500)
     available: bool = True
 
-def owned(db: Session, restaurant_id: int, user: User):
-    row = db.scalar(select(Restaurant).where(Restaurant.id == restaurant_id, Restaurant.owner_user_id == user.id))
-    if not row:
-        raise HTTPException(404, "Restaurant not found")
+def owned(db: Session, restaurant_id: int, user: User, permission: str = "menus.manage"):
+    row, _ = restaurant_scope(db, restaurant_id, user, permission)
     return row
 
 def category_data(c):
@@ -46,7 +45,7 @@ def menu_data(db: Session, restaurant_id: int, public=False):
 
 @router.get("")
 def get_menu(restaurant_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    owned(db, restaurant_id, user)
+    owned(db, restaurant_id, user, "menus.view")
     return menu_data(db, restaurant_id)
 
 @public_router.get("/{restaurant_id}/menu")

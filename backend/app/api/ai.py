@@ -8,6 +8,7 @@ from app.auth import get_current_user
 from app.database import get_db
 from app.models.restaurant import MenuCategory, MenuItem, Restaurant
 from app.models.user import User
+from app.api.workforce import restaurant_scope
 
 router = APIRouter(tags=["restaurant AI"])
 
@@ -31,11 +32,7 @@ class MenuDescriptionRequest(BaseModel):
 
 
 def owned_restaurant(db: Session, restaurant_id: int, user: User) -> Restaurant:
-    restaurant = db.scalar(select(Restaurant).where(
-        Restaurant.id == restaurant_id, Restaurant.owner_user_id == user.id,
-    ))
-    if restaurant is None:
-        raise HTTPException(404, "Restaurant not found")
+    restaurant, _ = restaurant_scope(db, restaurant_id, user, "ai.execute")
     return restaurant
 
 

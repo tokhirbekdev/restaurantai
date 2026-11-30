@@ -31,6 +31,10 @@ class OpenAIProviderError(ProviderError):
 
 
 class GeminiProviderError(ProviderError):
+    def __init__(self, *, diagnostic_details: dict[str, Any] | None = None, **kwargs):
+        super().__init__(**kwargs)
+        self.diagnostic_details = diagnostic_details or {}
+
     def diagnostic_metadata(self) -> dict[str, Any]:
         return {
             "http_status": self.status_code,
@@ -38,6 +42,7 @@ class GeminiProviderError(ProviderError):
             "google_code": self.google_code if self.status_code is not None else None,
             "google_reason": (self.error_code if self.status_code is not None and self.error_code != self.google_code else None),
             "message": self.diagnostic_message[:240],
+            **self.diagnostic_details,
         }
 
 
@@ -334,7 +339,7 @@ class GeminiProvider:
 
     def _failure(self, *, status_code: int | None, error_code: str | None, error_type: str | None,
                  diagnostic_message: str, category: str, public_message: str,
-                 google_code: str | None = None) -> GeminiProviderError:
+                 google_code: str | None = None, diagnostic_details: dict[str, Any] | None = None) -> GeminiProviderError:
         _log_provider_failure("Gemini", status_code, error_code, error_type, diagnostic_message)
         return GeminiProviderError(
             category=category,
@@ -344,17 +349,23 @@ class GeminiProvider:
             error_type=error_type,
             diagnostic_message=diagnostic_message,
             google_code=google_code,
+            diagnostic_details=diagnostic_details,
         )
 
     def generate(self, agent: str, system_instructions: str, context: dict[str, Any]) -> dict[str, Any]:
         model_path = quote(self.model, safe="-_.")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_path}:generateContent"
+        provider_context = dict(context)
+        response_json_schema = provider_context.pop("_response_json_schema", None)
+        generation_config = {"responseMimeType": "application/json"}
+        if isinstance(response_json_schema, dict):
+            generation_config["responseJsonSchema"] = response_json_schema
         request_body = {
             "systemInstruction": {
                 "parts": [{"text": system_instructions + " Return only valid JSON matching the requested output schema."}]
             },
-            "contents": [{"role": "user", "parts": [{"text": json.dumps(context, ensure_ascii=False)}]}],
-            "generationConfig": {"responseMimeType": "application/json"},
+            "contents": [{"role": "user", "parts": [{"text": json.dumps(provider_context, ensure_ascii=False)}]}],
+            "generationConfig": generation_config,
         }
         retries = 0
         while True:
@@ -415,24 +426,59 @@ class GeminiProvider:
                     public_message="Gemini could not be reached after automatic retries. Retry the campaign shortly.",
                 ) from None
 
+        response_data = {}
         try:
             response_data = response.json()
-            candidates = response_data["candidates"]
-            parts = candidates[0]["content"]["parts"]
-            text = "".join(part["text"] for part in parts if isinstance(part, dict) and isinstance(part.get("text"), str))
-            result = json.loads(text)
-            if not isinstance(result, dict):
-                raise ValueError("Gemini JSON response must be an object.")
-        except (ValueError, KeyError, IndexError, TypeError):
+            candidates = response_data.get("candidates", [])
+            candidate = candidates[0] if isinstance(candidates, list) and candidates else {}
+            parts = candidate.get("content", {}).get("parts", []) if isinstance(candidate, dict) else []
+            text = "".join(part["text"] for part in parts if isinstance(part, dict) and isinstance(part.get("text"), str)) if isinstance(parts, list) else ""
+            if not text.strip():
+                raise ValueError("no_candidate_text")
+            result = _parse_json_object(text)
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            candidates = response_data.get("candidates", []) if isinstance(response_data, dict) else []
+            candidate = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else {}
+            feedback = response_data.get("promptFeedback", {}) if isinstance(response_data, dict) else {}
+            details = {
+                "failure_stage": "response_parse",
+                "parse_reason": _safe_identifier(str(exc)) or "invalid_response",
+                "candidate_count": len(candidates) if isinstance(candidates, list) else 0,
+                "finish_reason": _safe_identifier(candidate.get("finishReason")),
+                "block_reason": _safe_identifier(feedback.get("blockReason")) if isinstance(feedback, dict) else None,
+                "response_chars": len(text) if "text" in locals() and isinstance(text, str) else 0,
+            }
             raise self._failure(
                 status_code=response.status_code,
                 error_code="malformed_response",
                 error_type="invalid_json_response",
-                diagnostic_message="Gemini returned a malformed or empty JSON response.",
+                diagnostic_message="Gemini response did not contain a parseable JSON object.",
                 category="malformed_response",
                 public_message="Gemini returned a malformed structured response. Retry the campaign.",
+                diagnostic_details=details,
             ) from None
         return result
+
+
+def _parse_json_object(text: str) -> dict[str, Any]:
+    """Parse a JSON object, accepting common Gemini markdown fences or brief wrappers."""
+    candidate = text.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, re.IGNORECASE | re.DOTALL)
+    if fenced:
+        candidate = fenced.group(1).strip()
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        start = candidate.find("{")
+        if start < 0:
+            raise ValueError("invalid_json") from None
+        try:
+            parsed, _ = json.JSONDecoder().raw_decode(candidate[start:])
+        except json.JSONDecodeError:
+            raise ValueError("invalid_json") from None
+    if not isinstance(parsed, dict):
+        raise ValueError("json_root_not_object")
+    return parsed
 
 def get_provider():
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()

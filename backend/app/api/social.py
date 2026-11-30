@@ -30,6 +30,7 @@ from app.auth import get_current_user, jwt_secret
 from app.database import get_db, SessionLocal
 from app.models.restaurant import GeneratedImage, MenuItem, Restaurant, SocialConnection, SocialPost
 from app.models.user import User
+from app.api.workforce import accessible_restaurant_ids, restaurant_scope
 from app.agents.providers import ProviderError, get_provider
 from app.agents.service import AIService
 from app.agents.definitions import AGENT_DEFINITIONS
@@ -181,10 +182,8 @@ def decrypt_token(value: str) -> str:
         raise HTTPException(503, "Meta token storage key changed or the saved token cannot be decrypted. Reconnect Meta.") from exc
 
 
-def get_owned_restaurant(db, restaurant_id, user):
-    row = db.scalar(select(Restaurant).where(Restaurant.id == restaurant_id, Restaurant.owner_user_id == user.id))
-    if not row:
-        raise HTTPException(404, "Restaurant not found")
+def get_owned_restaurant(db, restaurant_id, user, permission="social.manage"):
+    row, _ = restaurant_scope(db, restaurant_id, user, permission)
     return row
 
 
@@ -704,9 +703,10 @@ def meta_disconnect(db: Session = Depends(get_db), user: User = Depends(get_curr
 
 @router.get("/posts")
 def list_posts(restaurant_id: int | None = None, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    q = select(SocialPost).where(SocialPost.owner_user_id == user.id)
+    restaurant_ids = accessible_restaurant_ids(db, user, "social.view")
+    q = select(SocialPost).where(SocialPost.restaurant_id.in_(restaurant_ids))
     if restaurant_id is not None:
-        get_owned_restaurant(db, restaurant_id, user)
+        get_owned_restaurant(db, restaurant_id, user, "social.view")
         q = q.where(SocialPost.restaurant_id == restaurant_id)
     return [serialize(x) for x in db.scalars(q.order_by(SocialPost.created_at.desc())).all()]
 
@@ -734,8 +734,11 @@ def save_post(payload: PostIn, db: Session = Depends(get_db), user: User = Depen
 def update_post(post_id: int, payload: PostIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     get_owned_restaurant(db, payload.restaurant_id, user)
     validate_generated_image_reference(payload.image_url, payload.restaurant_id, db, user)
-    row = db.scalar(select(SocialPost).where(SocialPost.id == post_id, SocialPost.owner_user_id == user.id))
+    row = db.get(SocialPost, post_id)
     if not row:
+        raise HTTPException(404, "Draft not found")
+    get_owned_restaurant(db, row.restaurant_id, user, "social.manage")
+    if payload.restaurant_id != row.restaurant_id:
         raise HTTPException(404, "Draft not found")
     if row.status in {"publishing", "published"}:
         raise HTTPException(409, "This post can no longer be edited.")
@@ -750,9 +753,10 @@ def update_post(post_id: int, payload: PostIn, db: Session = Depends(get_db), us
 
 @router.delete("/posts/{post_id}", status_code=204)
 def delete_post(post_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(SocialPost).where(SocialPost.id == post_id, SocialPost.owner_user_id == user.id))
+    row = db.get(SocialPost, post_id)
     if not row:
         raise HTTPException(404, "Draft not found")
+    get_owned_restaurant(db, row.restaurant_id, user, "social.manage")
     if row.status in {"publishing", "published"}:
         raise HTTPException(409, "This post can no longer be deleted.")
     db.delete(row)
@@ -762,9 +766,10 @@ def delete_post(post_id: int, db: Session = Depends(get_db), user: User = Depend
 
 @router.post("/posts/{post_id}/approve")
 def approve_post(post_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(SocialPost).where(SocialPost.id == post_id, SocialPost.owner_user_id == user.id))
+    row = db.get(SocialPost, post_id)
     if not row:
         raise HTTPException(404, "Post not found")
+    get_owned_restaurant(db, row.restaurant_id, user, "social.publish")
     if row.status not in {"draft", "failed", "scheduled"}:
         raise HTTPException(409, "Only a draft or failed post can be approved.")
     if not row.caption.strip() or not row.image_url.strip():
@@ -853,9 +858,10 @@ def publish_post(db: Session, row: SocialPost) -> dict:
 
 @router.post("/posts/{post_id}/publish")
 def publish_now(post_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(SocialPost).where(SocialPost.id == post_id, SocialPost.owner_user_id == user.id))
+    row = db.get(SocialPost, post_id)
     if not row:
         raise HTTPException(404, "Post not found")
+    get_owned_restaurant(db, row.restaurant_id, user, "social.publish")
     try:
         return publish_post(db, row)
     except RuntimeError as exc:
@@ -864,9 +870,10 @@ def publish_now(post_id: int, db: Session = Depends(get_db), user: User = Depend
 
 @router.post("/posts/{post_id}/schedule")
 def schedule_post(post_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(SocialPost).where(SocialPost.id == post_id, SocialPost.owner_user_id == user.id))
+    row = db.get(SocialPost, post_id)
     if not row:
         raise HTTPException(404, "Post not found")
+    get_owned_restaurant(db, row.restaurant_id, user, "social.publish")
     if not row.scheduled_at:
         raise HTTPException(422, "Choose a future publish time before scheduling.")
     try:
@@ -931,9 +938,10 @@ def generate_caption(payload: PostIn, db: Session = Depends(get_db), user: User 
 
 @router.get("/posts/{post_id}/export")
 def export_post(post_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.scalar(select(SocialPost).where(SocialPost.id == post_id, SocialPost.owner_user_id == user.id))
+    row = db.get(SocialPost, post_id)
     if not row:
         raise HTTPException(404, "Draft not found")
+    get_owned_restaurant(db, row.restaurant_id, user, "social.view")
     content = f"Platform: {row.platform.title()}\nStatus: {row.status}\nScheduled: {row.scheduled_at or 'Not scheduled'}\nImage: {row.image_url or 'None attached'}\nPlatform post ID: {row.platform_post_id or 'Not published'}\nAPI error: {row.api_error or 'None'}\n\n{row.caption}\n"
     return Response(content, media_type="text/plain; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="restaurantai-post-{row.id}.txt"'})
 

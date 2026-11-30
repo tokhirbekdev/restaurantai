@@ -10,6 +10,10 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import get_db
+# CORS middleware snapshots this value when the app is imported. Keep test
+# startup aligned with the exact local frontend origins used by the suite.
+os.environ["APP_ENV"] = "test"
+os.environ["FRONTEND_ORIGIN"] = "http://localhost:3000,http://127.0.0.1:3000"
 from app.main import app
 from app.models.restaurant import Base, Campaign, GeneratedImage, Restaurant, SocialConnection, SocialPost
 from app.api import social as social_api
@@ -17,7 +21,7 @@ from app.api import ai as ai_api
 from app.api import uploads as uploads_api
 from app.models.user import User, UserSession
 from app.auth import SESSION_COOKIE, cookie_settings, hash_password, needs_password_rehash
-from app.security import auth_rate_limiter
+from app.security import allowed_origins, auth_rate_limiter
 from app.agents.definitions import AGENT_DEFINITIONS, SPECIALIST_ORDER
 from app.agents.providers import GeminiProvider, GeminiProviderError, MockProvider, OpenAIProvider, OpenAIProviderError, get_provider
 from app.agents.workflow import run_campaign
@@ -57,6 +61,7 @@ def clean_db(monkeypatch, request):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("APP_ENV", raising=False)
     monkeypatch.delenv("AUTH_COOKIE_SECURE", raising=False)
+    monkeypatch.setenv("AUTH_COOKIE_SAMESITE", "lax")
     monkeypatch.setenv("FRONTEND_ORIGIN", "http://localhost:3000,http://127.0.0.1:3000")
     auth_rate_limiter.clear()
     client.cookies.clear()
@@ -438,6 +443,7 @@ def test_social_generated_image_persists_and_is_owner_scoped(monkeypatch, tmp_pa
     fetched = client.get(image["image_url"])
     assert fetched.status_code == 200 and fetched.content == png
     assert fetched.headers["cache-control"] == "private, no-store"
+    assert client.get(f"/uploads/generated-images/{image['id']}.png").status_code == 404
 
     # A missing session cannot generate or read images.
     client.post("/api/v1/auth/logout")
@@ -695,6 +701,45 @@ def test_mock_provider_runs_new_agent_workflow_and_review_response():
     review = client.post("/api/v1/reviews", json={"restaurant_id": restaurant["id"], "customer_name": "Guest", "rating": 4, "comment": "Good"}).json()
     suggestion = client.post(f"/api/v1/reviews/{review['id']}/suggest-response")
     assert suggestion.status_code == 200 and suggestion.json()["saved"] is False
+
+
+def test_async_agent_workflow_completes_and_is_pollable():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Async Workflow Kitchen"}).json()
+    started = client.post("/api/v1/agents/workflow/async", json={"restaurant_id": restaurant["id"], "inputs": {"objective": "Grow awareness"}})
+    assert started.status_code == 202, started.text
+    workflow_id = started.json()["workflow_id"]
+    result = client.get(f"/api/v1/agents/workflow/{workflow_id}")
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert body["status"] == "completed"
+    assert len(body["executions"]) == 8
+    assert all(execution["status"] == "completed" for execution in body["executions"])
+
+
+def test_async_agent_workflow_reports_provider_failure_without_success_claim(monkeypatch):
+    class PartialFake:
+        name, mode = "test", "mock"
+        def generate(self, agent, instructions, context):
+            if agent == "Designer":
+                raise RuntimeError("design unavailable")
+            from app.agents.product_agents import PRODUCT_AGENTS
+            slug = next(key for key, value in PRODUCT_AGENTS.items() if value["name"] == agent)
+            defaults = {"str": "Draft", "list": [], "bool": False, "num": 88}
+            return {key: defaults[kind] for key, kind in PRODUCT_AGENTS[slug]["schema"].items()}
+
+    monkeypatch.setattr("app.api.agents.get_provider", lambda: PartialFake())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Async Failure Kitchen"}).json()
+    started = client.post("/api/v1/agents/workflow/async", json={"restaurant_id": restaurant["id"], "inputs": {"objective": "Grow awareness"}})
+    assert started.status_code == 202, started.text
+    result = client.get(f"/api/v1/agents/workflow/{started.json()['workflow_id']}")
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert body["status"] == "partial_failure"
+    assert len(body["executions"]) == 8
+    failed = next(run for run in body["executions"] if run["agent"] == "Designer")
+    assert failed["status"] == "failed"
+    assert failed["error"] == "design unavailable"
+    assert body["results"]["designer"]["status"] == "failed"
 
 
 def test_reviews_reservations_analytics_qr_and_owner_isolation():
@@ -1275,8 +1320,11 @@ def test_auth_production_cookie_is_secure_and_invalid_config_fails(monkeypatch):
     monkeypatch.delenv("AUTH_COOKIE_SECURE", raising=False)
     monkeypatch.setenv("JWT_SECRET_KEY", "test-production-secret-that-is-long-enough-32")
     assert cookie_settings() == {"secure": True, "samesite": "lax"}
-    response = client.post("/api/v1/auth/register", json={"email": "secure@example.com", "password": "another-long-test-password"})
-    assert response.status_code == 201
+    db = TestingSession()
+    db.add(User(email="secure@example.com", password_hash=hash_password("another-long-test-password"), email_verified=True))
+    db.commit(); db.close()
+    response = client.post("/api/v1/auth/login", json={"email": "secure@example.com", "password": "another-long-test-password"})
+    assert response.status_code == 200
     assert "secure" in response.headers["set-cookie"].lower()
     monkeypatch.setenv("AUTH_COOKIE_SECURE", "false")
     with pytest.raises(RuntimeError, match="must be enabled"):
@@ -1325,6 +1373,10 @@ def test_auth_csrf_origin_guard_and_credentialed_cors():
     assert without_origin.post("/api/v1/restaurants", json=protected_write).status_code == 403
     allowed = client.post("/api/v1/restaurants", json=protected_write, headers={"Origin": "http://localhost:3000"})
     assert allowed.status_code == 201
+    allowed_loopback = client.post("/api/v1/restaurants", json={"name": "Loopback Origin Kitchen"}, headers={"Origin": "http://127.0.0.1:3000"})
+    assert allowed_loopback.status_code == 201
+    rejected = client.post("/api/v1/restaurants", json={"name": "Rejected Origin Kitchen"}, headers={"Origin": "https://attacker.example"})
+    assert rejected.status_code == 403
     preflight = client.options("/api/v1/restaurants", headers={
         "Origin": "http://localhost:3000",
         "Access-Control-Request-Method": "POST",
@@ -1332,9 +1384,27 @@ def test_auth_csrf_origin_guard_and_credentialed_cors():
     })
     assert preflight.status_code == 200
     assert preflight.headers["access-control-allow-origin"] == "http://localhost:3000"
+    loopback_preflight = client.options("/api/v1/restaurants", headers={
+        "Origin": "http://127.0.0.1:3000",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type,authorization",
+    })
+    assert loopback_preflight.status_code == 200
+    assert loopback_preflight.headers["access-control-allow-origin"] == "http://127.0.0.1:3000"
     assert preflight.headers["access-control-allow-credentials"] == "true"
     assert "POST" in preflight.headers["access-control-allow-methods"]
     assert "authorization" in preflight.headers["access-control-allow-headers"].lower()
+
+
+def test_development_origin_allowlist_is_exact_and_production_stays_explicit(monkeypatch):
+    monkeypatch.setenv("FRONTEND_ORIGIN", "https://demo.example")
+    monkeypatch.setenv("APP_ENV", "development")
+    assert allowed_origins() == {
+        "https://demo.example", "http://localhost:3000", "http://127.0.0.1:3000",
+    }
+
+    monkeypatch.setenv("APP_ENV", "production")
+    assert allowed_origins() == {"https://demo.example"}
 
 def test_auth_legacy_scrypt_hash_is_accepted_then_rehashed(monkeypatch):
     import app.auth as auth_module
@@ -1562,6 +1632,105 @@ def _gemini_success_response(output):
         json={"candidates": [{"content": {"parts": [{"text": json.dumps(output)}]}}]},
         request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"),
     )
+
+
+def test_gemini_content_creator_parses_valid_json_response(monkeypatch):
+    import app.agents.providers as providers
+    output = {"caption": "Fresh flavors, made for your table.", "hashtags": ["#LocalEats"], "short_description": "A neighborhood favorite.", "language": "English"}
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: httpx.Response(
+        200,
+        json={"candidates": [{"content": {"parts": [{"text": "```json\n" + json.dumps(output) + "\n```"}]}}]},
+        request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent"),
+    ))
+    result = GeminiProvider("fake-test-key", "test-model").generate("Content Creator", "Return JSON", {"brief": "Dinner"})
+    assert result == output
+
+
+def test_gemini_malformed_json_error_contains_safe_diagnostics(monkeypatch, caplog):
+    import app.agents.providers as providers
+    monkeypatch.setattr(providers.httpx, "post", lambda *args, **kwargs: httpx.Response(
+        200,
+        json={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": '{"caption":'}]}}]},
+        request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent"),
+    ))
+    with pytest.raises(GeminiProviderError) as raised:
+        GeminiProvider("fake-test-key", "test-model").generate("Content Creator", "Return JSON", {})
+    metadata = raised.value.diagnostic_metadata()
+    assert raised.value.category == "malformed_response"
+    assert metadata["failure_stage"] == "response_parse"
+    assert metadata["parse_reason"] == "invalid_json"
+    assert metadata["candidate_count"] == 1
+    assert metadata["finish_reason"] == "STOP"
+    assert "caption" not in caplog.text
+    assert "fake-test-key" not in caplog.text
+
+
+def test_content_creator_retries_missing_fields_and_succeeds(monkeypatch):
+    calls = []
+    class MissingThenValid:
+        name, mode = "gemini", "live"
+        def generate(self, agent, instructions, context):
+            calls.append(instructions)
+            if len(calls) == 1:
+                return {"caption": "Incomplete"}
+            return {"caption": "A fresh plate awaits.", "hashtags": [], "short_description": "Made fresh.", "language": "English"}
+
+    monkeypatch.setattr("app.api.agents.get_provider", lambda: MissingThenValid())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Structured Output Kitchen"}).json()
+    response = client.post("/api/v1/agents/content-creator/execute", json={
+        "restaurant_id": restaurant["id"], "inputs": {"brief": "Write a welcoming dinner caption", "platform": "instagram", "language": "English"},
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "completed"
+    assert response.json()["output"]["caption"] == "A fresh plate awaits."
+    assert len(calls) == 2
+    assert "caption" in calls[0] and "hashtags" in calls[0] and "Return every required key" in calls[0]
+    assert "previous response" in calls[1]
+
+
+def test_content_creator_retries_malformed_gemini_json(monkeypatch):
+    import app.agents.providers as providers
+    requests = []
+    output = {"caption": "A fresh plate awaits.", "hashtags": ["#LocalEats"], "short_description": "Made fresh.", "language": "English"}
+    def fake_post(url, **kwargs):
+        requests.append(kwargs["json"])
+        if len(requests) == 1:
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": '{"caption":'}]}}]}, request=httpx.Request("POST", url))
+        return _gemini_success_response(output)
+
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    monkeypatch.setattr("app.api.agents.get_provider", lambda: GeminiProvider("fake-test-key", "test-model"))
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Malformed JSON Kitchen"}).json()
+    response = client.post("/api/v1/agents/content-creator/execute", json={
+        "restaurant_id": restaurant["id"], "inputs": {"brief": "Write a welcoming dinner caption", "platform": "instagram", "language": "English"},
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "completed"
+    assert response.json()["output"] == output
+    assert len(requests) == 2
+    schema = requests[0]["generationConfig"]["responseJsonSchema"]
+    assert schema["required"] == ["caption", "hashtags", "short_description", "language"]
+    assert schema["properties"]["hashtags"] == {"type": "array"}
+    assert "_response_json_schema" not in requests[0]["contents"][0]["parts"][0]["text"]
+
+
+def test_content_creator_retry_exhaustion_remains_failed(monkeypatch):
+    calls = []
+    class AlwaysMissingFields:
+        name, mode = "gemini", "live"
+        def generate(self, agent, instructions, context):
+            calls.append(True)
+            return {"caption": "This is not a complete response."}
+
+    monkeypatch.setattr("app.api.agents.get_provider", lambda: AlwaysMissingFields())
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Retry Exhaustion Kitchen"}).json()
+    response = client.post("/api/v1/agents/content-creator/execute", json={
+        "restaurant_id": restaurant["id"], "inputs": {"brief": "Write a welcoming dinner caption", "platform": "instagram", "language": "English"},
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "failed"
+    assert response.json()["error"] == "Agent response field 'hashtags' must be list"
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("api_key", [
@@ -2213,3 +2382,476 @@ def test_retry_recovers_stale_running_campaign_from_checkpoints(monkeypatch):
     assert provider.calls == [*SPECIALIST_ORDER[2:], "Quality Assurance", "Project Manager"]
     for name, output in saved_outputs.items():
         assert recovered.json()["agent_outputs"][name] == output
+
+
+def _login_workforce_owner():
+    response = client.post("/api/v1/auth/login", json={"email": "suite@example.com", "password": "suite-test-password-123"})
+    assert response.status_code == 200, response.text
+
+
+def _invite_and_activate_employee(restaurant_id, email, full_name, *, role="employee", branch_id=None):
+    invited = client.post("/api/v1/workforce/employees", params={"restaurant_id": restaurant_id}, json={
+        "full_name": full_name, "email": email, "job_title": "Marketing", "role": role,
+        "branch_id": branch_id,
+    })
+    assert invited.status_code == 201, invited.text
+    token = invited.json()["invitation_token"]
+
+    registered = client.post("/api/v1/auth/register", json={"email": email, "password": "employee-test-password-123"})
+    assert registered.status_code == 201, registered.text
+    accepted = client.post("/api/v1/workforce/invitations/accept", json={"token": token})
+    assert accepted.status_code == 200, accepted.text
+    employee_id = accepted.json()["id"]
+    _login_workforce_owner()
+    return employee_id, token
+
+
+def test_employee_invitation_creates_shared_login_and_scopes_assigned_tasks():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Employee Login Kitchen"}).json()
+    other_restaurant = client.post("/api/v1/restaurants", json={"name": "Unrelated Kitchen"}).json()
+    invited = client.post("/api/v1/workforce/employees", params={"restaurant_id": restaurant["id"]}, json={
+        "full_name": "Employee Login", "email": "employee-login@example.com", "role": "employee",
+    })
+    assert invited.status_code == 201, invited.text
+    token = invited.json()["invitation_token"]
+
+    client.post("/api/v1/auth/logout")
+    accepted = client.post("/api/v1/workforce/invitations/accept", json={
+        "token": token, "password": "employee-login-password-123",
+    })
+    assert accepted.status_code == 200, accepted.text
+    employee_id = accepted.json()["id"]
+    assert accepted.json()["user_id"] is not None
+    assert client.get("/api/v1/auth/me").json()["email"] == "employee-login@example.com"
+    assert client.post("/api/v1/workforce/invitations/accept", json={"token": token}).status_code == 400
+    assert [row["id"] for row in client.get("/api/v1/restaurants").json()] == [restaurant["id"]]
+
+    client.post("/api/v1/auth/logout")
+    assert client.post("/api/v1/auth/login", json={
+        "email": "employee-login@example.com", "password": "employee-login-password-123",
+    }).status_code == 200
+    _login_workforce_owner()
+    assigned = client.post("/api/v1/workforce/tasks", json={
+        "restaurant_id": restaurant["id"], "employee_id": employee_id, "title": "Assigned task",
+    }).json()
+    unassigned = client.post("/api/v1/workforce/tasks", json={
+        "restaurant_id": restaurant["id"], "title": "Other employee task",
+    }).json()
+    foreign = client.post("/api/v1/workforce/tasks", json={
+        "restaurant_id": other_restaurant["id"], "title": "Foreign restaurant task",
+    }).json()
+    client.post("/api/v1/auth/logout")
+    client.post("/api/v1/auth/login", json={
+        "email": "employee-login@example.com", "password": "employee-login-password-123",
+    })
+    visible = client.get(f"/api/v1/workforce/tasks?restaurant_id={restaurant['id']}")
+    assert visible.status_code == 200
+    assert [row["id"] for row in visible.json()] == [assigned["id"]]
+    assert client.get(f"/api/v1/workforce/tasks?restaurant_id={other_restaurant['id']}").status_code == 404
+    assert client.get(f"/api/v1/workforce/tasks/{unassigned['id']}").status_code == 404
+    assert client.get(f"/api/v1/workforce/tasks/{foreign['id']}").status_code == 404
+    assert client.get(f"/api/v1/workforce/context?restaurant_id={other_restaurant['id']}").status_code == 404
+
+
+def test_employee_invitation_reuses_existing_user_account():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Existing Account Kitchen"}).json()
+    invited = client.post("/api/v1/workforce/employees", params={"restaurant_id": restaurant["id"]}, json={
+        "full_name": "Existing Account", "email": "existing-employee@example.com",
+    }).json()
+    registered = client.post("/api/v1/auth/register", json={
+        "email": "existing-employee@example.com", "password": "existing-employee-password-123",
+    })
+    assert registered.status_code == 201
+    client.post("/api/v1/auth/logout")
+
+    rejected = client.post("/api/v1/workforce/invitations/accept", json={
+        "token": invited["invitation_token"], "password": "incorrect-existing-password",
+    })
+    assert rejected.status_code == 401
+    accepted = client.post("/api/v1/workforce/invitations/accept", json={
+        "token": invited["invitation_token"], "password": "existing-employee-password-123",
+    })
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["user_id"] == registered.json()["id"]
+    from sqlalchemy import func
+    from app.models.user import User
+    with TestingSession() as db:
+        assert db.scalar(select(func.count()).select_from(User).where(User.email == "existing-employee@example.com")) == 1
+
+
+def test_password_reset_uses_one_time_token_revokes_sessions_and_allows_login(monkeypatch):
+    import app.api.auth as auth_api
+    delivered = {}
+
+    def fake_delivery(email, token):
+        delivered.update(email=email, token=token)
+        return True
+
+    monkeypatch.setattr(auth_api, "send_password_reset_email", fake_delivery)
+    requested = client.post("/api/v1/auth/password-reset/request", json={"email": "suite@example.com"})
+    assert requested.status_code == 202
+    assert requested.json()["message"].startswith("If an account exists")
+    assert delivered["email"] == "suite@example.com"
+    assert delivered["token"] not in requested.text
+
+    changed = client.post("/api/v1/auth/password-reset/complete", json={
+        "token": delivered["token"], "new_password": "suite-reset-password-123",
+    })
+    assert changed.status_code == 204
+    assert client.get("/api/v1/auth/me").status_code == 401
+    assert client.post("/api/v1/auth/login", json={
+        "email": "suite@example.com", "password": "suite-test-password-123",
+    }).status_code == 401
+    assert client.post("/api/v1/auth/login", json={
+        "email": "suite@example.com", "password": "suite-reset-password-123",
+    }).status_code == 200
+    replay = client.post("/api/v1/auth/password-reset/complete", json={
+        "token": delivered["token"], "new_password": "another-reset-password-123",
+    })
+    assert replay.status_code == 400
+
+
+def test_workforce_invitation_branch_scope_and_restaurant_isolation():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Workforce Cafe"}).json()
+    branch = client.post("/api/v1/workforce/branches", params={"restaurant_id": restaurant["id"]},
+                         json={"name": "Downtown", "address": "10 Main Street"})
+    assert branch.status_code == 201
+    second_branch = client.post("/api/v1/workforce/branches", params={"restaurant_id": restaurant["id"]},
+                                json={"name": "Harbor", "address": "2 Quay Road"})
+    assert second_branch.status_code == 201
+    employee_id, invitation_token = _invite_and_activate_employee(
+        restaurant["id"], "staff-workforce@example.com", "Sam Staff", branch_id=branch.json()["id"])
+    assert invitation_token
+    listed = client.get(f"/api/v1/workforce/employees?restaurant_id={restaurant['id']}")
+    assert listed.status_code == 200
+    assert listed.json()[0]["id"] == employee_id
+    assert listed.json()[0]["branch_name"] == "Downtown"
+    assert "invitation_token" not in listed.text
+
+    other_restaurant = client.post("/api/v1/restaurants", json={"name": "Other Workforce Cafe"}).json()
+    client.post("/api/v1/auth/login", json={"email": "staff-workforce@example.com", "password": "employee-test-password-123"})
+    assert client.get("/api/v1/restaurants").json()[0]["id"] == restaurant["id"]
+    assert client.get(f"/api/v1/workforce/context?restaurant_id={restaurant['id']}").json()["role"] == "employee"
+    assert client.get(f"/api/v1/workforce/employees?restaurant_id={restaurant['id']}").status_code == 403
+    assert [row["id"] for row in client.get(f"/api/v1/workforce/branches?restaurant_id={restaurant['id']}").json()] == [branch.json()["id"]]
+    assert client.get(f"/api/v1/workforce/employees?restaurant_id={other_restaurant['id']}").status_code == 404
+    assert client.get(f"/api/v1/workforce/branches?restaurant_id={other_restaurant['id']}").status_code == 404
+    _login_workforce_owner()
+
+
+def test_agent_employee_assignments_are_many_to_many_and_primary_is_unique():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Assignment Cafe"}).json()
+    employee_a, _ = _invite_and_activate_employee(restaurant["id"], "agent-a@example.com", "Alex A")
+    employee_b, _ = _invite_and_activate_employee(restaurant["id"], "agent-b@example.com", "Blair B")
+
+    marketing = client.put(f"/api/v1/workforce/agents/marketing-strategist/assignments?restaurant_id={restaurant['id']}",
+        json={"employee_ids": [employee_a, employee_b], "primary_employee_id": employee_a})
+    content = client.put(f"/api/v1/workforce/agents/content-creator/assignments?restaurant_id={restaurant['id']}",
+        json={"employee_ids": [employee_a, employee_b], "primary_employee_id": employee_b})
+    assert marketing.status_code == content.status_code == 200
+    agents = client.get(f"/api/v1/workforce/agents?restaurant_id={restaurant['id']}").json()
+    by_slug = {row["slug"]: row for row in agents}
+    assert {row["id"] for row in by_slug["marketing-strategist"]["assigned_employees"]} == {employee_a, employee_b}
+    assert by_slug["marketing-strategist"]["primary_employee_id"] == employee_a
+    assert by_slug["content-creator"]["primary_employee_id"] == employee_b
+
+    employees = client.get(f"/api/v1/workforce/employees?restaurant_id={restaurant['id']}").json()
+    assert {row["id"] for row in employees[0]["assigned_agents"]} == {
+        by_slug["marketing-strategist"]["id"], by_slug["content-creator"]["id"]}
+
+    other_restaurant = client.post("/api/v1/restaurants", json={"name": "Other Assignment Cafe"}).json()
+    foreign_employee, _ = _invite_and_activate_employee(other_restaurant["id"], "foreign-agent@example.com", "Foreign Employee")
+    cross_assignment = client.put(f"/api/v1/workforce/agents/seo-specialist/assignments?restaurant_id={restaurant['id']}",
+        json={"employee_ids": [foreign_employee], "primary_employee_id": foreign_employee})
+    cross_task = client.post("/api/v1/workforce/tasks", json={"restaurant_id": restaurant["id"],
+        "employee_id": foreign_employee, "title": "Cross restaurant assignment"})
+    assert cross_assignment.status_code == 404
+    assert cross_task.status_code == 404
+
+
+def test_workforce_task_agent_execution_requires_human_approval_and_records_history():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Task Review Cafe", "location": "Riga"}).json()
+    employee_id, _ = _invite_and_activate_employee(restaurant["id"], "reviewer@example.com", "Riley Reviewer")
+    created = client.post("/api/v1/workforce/tasks", json={
+        "restaurant_id": restaurant["id"], "agent_slug": "content-creator", "employee_id": employee_id,
+        "title": "Draft a seasonal menu post", "description": "Create a factual draft based on the supplied brief.",
+        "action_type": "work", "priority": "high",
+    })
+    assert created.status_code == 201, created.text
+    task = created.json()
+    assert task["requires_approval"] is True
+    assert client.patch(f"/api/v1/workforce/tasks/{task['id']}", json={"status": "completed"}).status_code == 409
+
+    run = client.post(f"/api/v1/workforce/tasks/{task['id']}/run-agent")
+    assert run.status_code == 200, run.text
+    assert run.json()["execution"]["status"] == "completed"
+    assert run.json()["task"]["status"] == "in_review"
+
+    client.post("/api/v1/auth/login", json={"email": "reviewer@example.com", "password": "employee-test-password-123"})
+    assert client.post(f"/api/v1/workforce/tasks/{task['id']}/approval", json={"decision": "approved"}).status_code == 403
+    direct_run = client.post("/api/v1/agents/content-creator/execute", json={"restaurant_id": restaurant["id"], "inputs": {"brief": "bypass check"}})
+    assert direct_run.status_code == 403
+    direct_workflow = client.post("/api/v1/agents/workflow", json={"restaurant_id": restaurant["id"], "inputs": {}})
+    assert direct_workflow.status_code == 403
+    async_workflow = client.post("/api/v1/agents/workflow/async", json={"restaurant_id": restaurant["id"], "inputs": {}})
+    assert async_workflow.status_code == 403
+    comment = client.post(f"/api/v1/workforce/tasks/{task['id']}/comments", json={"body": "I have reviewed the draft."})
+    assert comment.status_code == 201
+    _login_workforce_owner()
+
+    decision = client.post(f"/api/v1/workforce/tasks/{task['id']}/approval", json={
+        "decision": "changes_requested", "notes": "Please tighten the claim and resubmit."})
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["task"]["status"] == "in_progress"
+    assert client.patch(f"/api/v1/workforce/tasks/{task['id']}", json={"status": "in_review"}).status_code == 200
+    approved = client.post(f"/api/v1/workforce/tasks/{task['id']}/approval", json={"decision": "approved", "notes": "Reviewed."})
+    assert approved.status_code == 200
+    assert approved.json()["task"]["status"] == "completed"
+    assert approved.json()["task"]["completed_at"]
+
+    from app.models.restaurant import AgentExecution
+    with TestingSession() as db:
+        execution = db.scalar(select(AgentExecution).where(AgentExecution.task_id == task["id"]))
+        assert execution is not None and execution.status == "completed"
+    detail = client.get(f"/api/v1/workforce/tasks/{task['id']}").json()
+    assert [item["decision"] for item in detail["approvals"]] == ["changes_requested", "approved"]
+    assert any(item["author_agent_id"] for item in detail["comments"])
+    assert any(item["author_employee_id"] for item in detail["comments"])
+    activity = client.get(f"/api/v1/workforce/activity?restaurant_id={restaurant['id']}").json()
+    assert any(item["action"] == "approval_approved" for item in activity)
+
+
+def test_employee_cannot_reassign_or_bypass_approval_for_protected_task():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Protected Task Cafe"}).json()
+    employee_id, _ = _invite_and_activate_employee(restaurant["id"], "protected@example.com", "Pat Protected")
+    task = client.post("/api/v1/workforce/tasks", json={
+        "restaurant_id": restaurant["id"], "employee_id": employee_id, "title": "Publish campaign post",
+        "action_type": "publish_social_post", "description": "Create a post and request review.",
+    }).json()
+    assert task["requires_approval"] is True
+    client.post("/api/v1/auth/login", json={"email": "protected@example.com", "password": "employee-test-password-123"})
+    assert client.patch(f"/api/v1/workforce/tasks/{task['id']}", json={"employee_id": None}).status_code == 403
+    assert client.patch(f"/api/v1/workforce/tasks/{task['id']}", json={"status": "completed"}).status_code == 409
+    assert client.post(f"/api/v1/workforce/tasks/{task['id']}/approval", json={"decision": "approved"}).status_code == 403
+    _login_workforce_owner()
+
+
+def test_restaurant_admin_role_and_tenant_scoped_permissions():
+    first = client.post("/api/v1/restaurants", json={"name": "Admin Workspace One"}).json()
+    second = client.post("/api/v1/restaurants", json={"name": "Admin Workspace Two"}).json()
+    invitation = client.post("/api/v1/workforce/employees", params={"restaurant_id": first["id"]}, json={
+        "full_name": "Restaurant Admin", "email": "restaurant-admin@example.com", "role": "restaurant_admin",
+    })
+    assert invitation.status_code == 201, invitation.text
+    token = invitation.json()["invitation_token"]
+    admin_membership_id = invitation.json()["id"]
+    client.post("/api/v1/auth/logout")
+    accepted = client.post("/api/v1/workforce/invitations/accept", json={
+        "token": token, "password": "restaurant-admin-password-123",
+    })
+    assert accepted.status_code == 200, accepted.text
+    assert client.get("/api/v1/auth/me").json()["role"] == "RESTAURANT_ADMIN"
+    assert [row["id"] for row in client.get("/api/v1/restaurants").json()] == [first["id"]]
+    assert client.get(f"/api/v1/restaurants/{first['id']}").status_code == 200
+    assert client.get(f"/api/v1/restaurants/{second['id']}").status_code == 404
+    assert client.get(f"/api/v1/restaurants/{first['id']}/menu").status_code == 200
+    escalation = client.patch(f"/api/v1/workforce/employees/{admin_membership_id}", json={"role": "restaurant_admin"})
+    assert escalation.status_code == 403
+    admin_invite = client.post("/api/v1/workforce/employees", params={"restaurant_id": first["id"]}, json={
+        "full_name": "Escalated Admin", "email": "escalated-admin@example.com", "role": "restaurant_admin",
+    })
+    assert admin_invite.status_code == 403
+    assert client.get(f"/api/v1/workforce/context?restaurant_id={second['id']}").status_code == 404
+
+
+def test_super_admin_bootstrap_platform_access_and_account_deactivation(monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("SUPER_ADMIN_EMAIL", "suite@example.com")
+    monkeypatch.setenv("SUPER_ADMIN_BOOTSTRAP_TOKEN", "a-very-long-platform-bootstrap-secret-token")
+    denied = client.post("/api/v1/auth/super-admin/bootstrap", json={"bootstrap_token": "incorrect-bootstrap-token-value-123456"})
+    assert denied.status_code == 403
+    elevated = client.post("/api/v1/auth/super-admin/bootstrap", json={"bootstrap_token": "a-very-long-platform-bootstrap-secret-token"})
+    assert elevated.status_code == 204
+    assert client.get("/api/v1/auth/me").json()["role"] == "SUPER_ADMIN"
+    assert client.get("/api/v1/platform/overview").status_code == 200
+
+    target_email = "deactivate-me@example.com"
+    target = User(email=target_email, password_hash=hash_password("deactivate-user-password-123"), email_verified=True)
+    with TestingSession() as db:
+        db.add(target); db.commit(); db.refresh(target); target_id = target.id
+    other_client = TestClient(app, headers={"Origin": "http://localhost:3000"})
+    login = other_client.post("/api/v1/auth/login", json={"email": target_email, "password": "deactivate-user-password-123"})
+    assert login.status_code == 200
+    disabled = client.patch(f"/api/v1/platform/users/{target_id}/status", json={"is_active": False})
+    assert disabled.status_code == 200 and disabled.json()["is_active"] is False
+    assert other_client.get("/api/v1/auth/me").status_code == 401
+    assert other_client.post("/api/v1/auth/login", json={"email": target_email, "password": "deactivate-user-password-123"}).status_code == 401
+    admin_id = client.get("/api/v1/auth/me").json()["id"]
+    assert client.patch(f"/api/v1/platform/users/{admin_id}/status", json={"is_active": False}).status_code == 409
+
+
+def test_email_verification_is_one_time_and_production_registration_requires_it(monkeypatch):
+    import app.api.auth as auth_api
+    delivered = {}
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-production-secret-long-enough-for-verification")
+    monkeypatch.setattr(auth_api, "send_email_verification", lambda email, token: delivered.update(email=email, token=token) or True)
+    registered = client.post("/api/v1/auth/register", json={
+        "full_name": "New Owner", "email": "new-owner@example.com", "password": "new-owner-password-123",
+    })
+    assert registered.status_code == 202
+    assert "token" not in registered.text
+    assert delivered["email"] == "new-owner@example.com"
+    assert client.post("/api/v1/auth/login", json={"email": delivered["email"], "password": "new-owner-password-123"}).status_code == 403
+    with TestingSession() as db:
+        from app.models.user import UserEmailVerification
+        record = db.get(UserEmailVerification, hashlib.sha256(delivered["token"].encode()).hexdigest())
+        assert record is not None
+        expiry = record.expires_at.replace(tzinfo=timezone.utc) if record.expires_at.tzinfo is None else record.expires_at
+        assert expiry > datetime.now(timezone.utc)
+    verified = client.post("/api/v1/auth/email-verification/complete", json={"token": delivered["token"]})
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["role"] == "RESTAURANT_OWNER"
+    assert client.post("/api/v1/auth/email-verification/complete", json={"token": delivered["token"]}).status_code == 400
+
+
+def test_pending_invitation_can_be_resent_and_old_token_is_invalidated():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Resend Invite Kitchen"}).json()
+    first = client.post("/api/v1/workforce/employees", params={"restaurant_id": restaurant["id"]}, json={
+        "full_name": "Pending Employee", "email": "pending-employee@example.com",
+    })
+    assert first.status_code == 201
+    resent = client.post(f"/api/v1/workforce/employees/{first.json()['id']}/resend-invitation")
+    assert resent.status_code == 200
+    assert resent.json()["invitation_token"] != first.json()["invitation_token"]
+    assert client.post("/api/v1/workforce/invitations/accept", json={
+        "token": first.json()["invitation_token"], "password": "pending-employee-password-123",
+    }).status_code == 400
+    accepted = client.post("/api/v1/workforce/invitations/accept", json={
+        "token": resent.json()["invitation_token"], "password": "pending-employee-password-123",
+    })
+    assert accepted.status_code == 200
+    assert accepted.json()["status"] == "active"
+
+
+def test_super_admin_can_transfer_restaurant_owner_with_audit_and_tenant_isolation(monkeypatch):
+    monkeypatch.setenv("SUPER_ADMIN_EMAIL", "suite@example.com")
+    monkeypatch.setenv("SUPER_ADMIN_BOOTSTRAP_TOKEN", "a-very-long-platform-bootstrap-secret-token")
+    assert client.post("/api/v1/auth/super-admin/bootstrap", json={
+        "bootstrap_token": "a-very-long-platform-bootstrap-secret-token",
+    }).status_code == 204
+    previous_owner_email = "previous-owner-transfer@example.com"
+    new_owner_email = "new-owner-transfer@example.com"
+    previous_owner = User(email=previous_owner_email, password_hash=hash_password("previous-owner-password-123"),
+                          full_name="Previous Owner", is_active=True, email_verified=True)
+    new_owner = User(email=new_owner_email, password_hash=hash_password("new-owner-password-123"),
+                     full_name="New Owner", is_active=True, email_verified=True)
+    with TestingSession() as db:
+        db.add_all([previous_owner, new_owner]); db.commit(); db.refresh(new_owner); new_owner_id = new_owner.id
+
+    previous_owner_client = TestClient(app, headers={"Origin": "http://localhost:3000"})
+    previous_login = previous_owner_client.post("/api/v1/auth/login", json={
+        "email": previous_owner_email, "password": "previous-owner-password-123",
+    })
+    assert previous_login.status_code == 200
+    restaurant = previous_owner_client.post("/api/v1/restaurants", json={"name": "Ownership Transfer Cafe"}).json()
+
+    transferred = client.patch(f"/api/v1/platform/restaurants/{restaurant['id']}/owner", json={
+        "owner_user_id": new_owner_id,
+    })
+    assert transferred.status_code == 200, transferred.text
+    assert transferred.json()["owner_user_id"] == new_owner_id
+    assert transferred.json()["owner_email"] == new_owner_email
+
+    new_owner_client = TestClient(app, headers={"Origin": "http://localhost:3000"})
+    signed_in = new_owner_client.post("/api/v1/auth/login", json={
+        "email": new_owner_email, "password": "new-owner-password-123",
+    })
+    assert signed_in.status_code == 200
+    assert signed_in.json()["role"] == "RESTAURANT_OWNER"
+    assert [row["id"] for row in new_owner_client.get("/api/v1/restaurants").json()] == [restaurant["id"]]
+    assert client.get("/api/v1/platform/activity").json()[0]["action"] == "owner_transferred"
+    assert previous_owner_client.get("/api/v1/restaurants").json() == []
+    assert previous_owner_client.get(f"/api/v1/restaurants/{restaurant['id']}").status_code == 404
+
+
+def test_limited_restaurant_admin_cannot_grant_extra_permissions_and_owner_can_reassign_tasks():
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Limited Admin Cafe"}).json()
+    employee_id, _ = _invite_and_activate_employee(restaurant["id"], "limited-staff@example.com", "Limited Staff")
+    allowed = ["employees.manage", "employees.view", "tasks.create", "tasks.view", "tasks.update", "tasks.comment"]
+    invite = client.post(f"/api/v1/workforce/employees?restaurant_id={restaurant['id']}", json={
+        "full_name": "Limited Admin", "email": "limited-admin@example.com", "role": "restaurant_admin",
+        "permissions": allowed,
+    })
+    assert invite.status_code == 201, invite.text
+    admin_client = TestClient(app, headers={"Origin": "http://localhost:3000"})
+    accepted = admin_client.post("/api/v1/workforce/invitations/accept", json={
+        "token": invite.json()["invitation_token"], "password": "limited-admin-password-123",
+    })
+    assert accepted.status_code == 200
+    admin_membership_id = invite.json()["id"]
+
+    escalation = admin_client.patch(f"/api/v1/workforce/employees/{admin_membership_id}", json={
+        "permissions": [*allowed, "social.publish"],
+    })
+    assert escalation.status_code == 403
+    overgrant = admin_client.post(f"/api/v1/workforce/employees?restaurant_id={restaurant['id']}", json={
+        "full_name": "Over Granted Manager", "email": "over-granted@example.com", "role": "department_manager",
+        "permissions": ["tasks.review"],
+    })
+    assert overgrant.status_code == 403
+    assignment_denied = admin_client.post("/api/v1/workforce/tasks", json={
+        "restaurant_id": restaurant["id"], "employee_id": employee_id, "title": "Unauthorized assignment",
+    })
+    assert assignment_denied.status_code == 403
+    unassigned_task = admin_client.post("/api/v1/workforce/tasks", json={
+        "restaurant_id": restaurant["id"], "title": "Task awaiting an assignee",
+    })
+    assert unassigned_task.status_code == 201, unassigned_task.text
+
+    _login_workforce_owner()
+    reassigned = client.patch(f"/api/v1/workforce/tasks/{unassigned_task.json()['id']}", json={
+        "employee_id": employee_id,
+    })
+    assert reassigned.status_code == 200, reassigned.text
+    assert reassigned.json()["employee_id"] == employee_id
+
+
+def test_branch_member_cannot_fetch_foreign_branch_execution_or_unscoped_workflow():
+    from app.models.restaurant import AgentExecution
+    from app.models.workforce import WorkforceTask
+
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Branch Execution Cafe"}).json()
+    branch_one = client.post(f"/api/v1/workforce/branches?restaurant_id={restaurant['id']}", json={"name": "North"}).json()
+    branch_two = client.post(f"/api/v1/workforce/branches?restaurant_id={restaurant['id']}", json={"name": "South"}).json()
+    invited = client.post(f"/api/v1/workforce/employees?restaurant_id={restaurant['id']}", json={
+        "full_name": "North Manager", "email": "north-manager@example.com", "role": "department_manager",
+        "branch_id": branch_one["id"], "permissions": ["agents.view", "branches.view", "tasks.view", "tasks.update"],
+    })
+    assert invited.status_code == 201, invited.text
+    owner_id = client.get("/api/v1/auth/me").json()["id"]
+    workflow_id = "00000000-0000-4000-8000-000000000019"
+    with TestingSession() as db:
+        task = WorkforceTask(restaurant_id=restaurant["id"], branch_id=branch_two["id"], created_by_user_id=owner_id,
+            title="South branch task", description="", action_type="work", priority="normal", status="pending", requires_approval=False)
+        db.add(task); db.flush()
+        execution = AgentExecution(owner_user_id=owner_id, restaurant_id=restaurant["id"], task_id=task.id,
+            agent_name="Content Creator", status="completed", provider="mock", mode="mock",
+            input_data={}, output_data={"caption": "private south branch output"}, workflow_id=workflow_id)
+        marker = AgentExecution(owner_user_id=owner_id, restaurant_id=restaurant["id"], task_id=None,
+            agent_name="Workflow Coordinator", status="completed", provider="mock", mode="mock",
+            input_data={}, output_data={"status": "completed"}, workflow_id=workflow_id)
+        db.add_all([execution, marker]); db.commit(); execution_id = execution.id
+
+    manager_client = TestClient(app, headers={"Origin": "http://localhost:3000"})
+    accepted = manager_client.post("/api/v1/workforce/invitations/accept", json={
+        "token": invited.json()["invitation_token"], "password": "north-manager-password-123",
+    })
+    assert accepted.status_code == 200
+    assert manager_client.get(f"/api/v1/agents/executions/{execution_id}").status_code == 404
+    listed = manager_client.get(f"/api/v1/agents/executions?restaurant_id={restaurant['id']}")
+    assert listed.status_code == 200 and execution_id not in {item["id"] for item in listed.json()}
+    listed_all = manager_client.get("/api/v1/agents/executions")
+    assert listed_all.status_code == 200 and execution_id not in {item["id"] for item in listed_all.json()}
+    assert manager_client.get(f"/api/v1/agents/workflow/{workflow_id}").status_code == 404
+    assert manager_client.post("/api/v1/agents/workflow/async", json={"restaurant_id": restaurant["id"]}).status_code == 403

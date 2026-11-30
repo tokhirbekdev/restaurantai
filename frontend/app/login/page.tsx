@@ -27,6 +27,8 @@ export default function LoginPage() {
     <label className="field"><span>Password</span><input name="password" type="password" autoComplete="current-password" required minLength={12} maxLength={1024} /></label>
     {error && <div className="inline-error" role="alert">{error}</div>}
     <button className="button-primary auth-submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
+    <p className="auth-switch"><Link href="/forgot-password">Forgot password?</Link></p>
+    <p className="auth-switch">Have an employee invitation? <Link href="/accept-invitation">Accept invitation</Link></p>
     <p className="auth-switch">New to RestaurantAI? <Link href="/register">Create an account</Link></p>
   </form></main>;
 }

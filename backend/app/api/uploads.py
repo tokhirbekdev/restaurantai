@@ -7,6 +7,7 @@ from app.auth import get_current_user
 from app.database import get_db
 from app.models.restaurant import MenuItem, Restaurant
 from app.models.user import User
+from app.api.workforce import restaurant_scope
 
 router = APIRouter(prefix="/restaurants/{restaurant_id}/images", tags=["images"])
 UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads"
@@ -15,8 +16,7 @@ ALLOWED = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "im
 
 @router.post("")
 async def upload_image(restaurant_id: int, kind: str, file: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    restaurant = db.scalar(select(Restaurant).where(Restaurant.id == restaurant_id, Restaurant.owner_user_id == user.id))
-    if not restaurant: raise HTTPException(404, "Restaurant not found")
+    restaurant, _ = restaurant_scope(db, restaurant_id, user, "restaurants.manage")
     if kind not in {"logo", "cover", "food", "gallery"}: raise HTTPException(422, "Image kind must be logo, cover, food, or gallery")
     extension = ALLOWED.get(file.content_type or "")
     if not extension: raise HTTPException(415, "Upload a JPEG, PNG, WebP, or GIF image")
@@ -38,8 +38,7 @@ async def upload_image(restaurant_id: int, kind: str, file: UploadFile = File(..
 
 @router.delete("/{filename}", status_code=204)
 def delete_image(restaurant_id: int, filename: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    restaurant = db.scalar(select(Restaurant).where(Restaurant.id == restaurant_id, Restaurant.owner_user_id == user.id))
-    if not restaurant: raise HTTPException(404, "Restaurant not found")
+    restaurant, _ = restaurant_scope(db, restaurant_id, user, "restaurants.manage")
     if Path(filename).name != filename or not filename.startswith(f"{restaurant_id}-"):
         raise HTTPException(404, "Image not found")
     path = UPLOAD_DIR / filename

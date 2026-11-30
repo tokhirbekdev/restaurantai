@@ -10,6 +10,7 @@ from app.models.restaurant import Campaign, MenuItem, Restaurant, SocialConnecti
 from app.models.user import User
 from app.agents.providers import provider_configuration
 from app.api.social import connection_status
+from app.api.workforce import accessible_restaurant_ids
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
@@ -21,25 +22,26 @@ def ai_provider_status(user: User = Depends(get_current_user)):
 
 @router.get("/summary")
 def dashboard_summary(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    restaurant_ids = accessible_restaurant_ids(db, user, "reports.view")
     social_connection = db.scalar(select(SocialConnection).where(SocialConnection.owner_user_id == user.id))
     social_status = connection_status(social_connection)
     now = datetime.now(timezone.utc)
     activity_start = now.date() - timedelta(days=29)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     previous_month_start = (month_start - timedelta(days=1)).replace(day=1)
-    this_month = db.scalar(select(func.count()).select_from(Campaign).where(Campaign.owner_user_id == user.id, Campaign.created_at >= month_start)) or 0
-    previous_month = db.scalar(select(func.count()).select_from(Campaign).where(Campaign.owner_user_id == user.id, Campaign.created_at >= previous_month_start, Campaign.created_at < month_start)) or 0
-    completed_decisions = db.scalar(select(func.count()).select_from(Campaign).where(Campaign.owner_user_id == user.id, Campaign.approval_status.in_(("approved", "rejected")))) or 0
-    approved_decisions = db.scalar(select(func.count()).select_from(Campaign).where(Campaign.owner_user_id == user.id, Campaign.approval_status == "approved")) or 0
+    this_month = db.scalar(select(func.count()).select_from(Campaign).where(Campaign.restaurant_id.in_(restaurant_ids), Campaign.created_at >= month_start)) or 0
+    previous_month = db.scalar(select(func.count()).select_from(Campaign).where(Campaign.restaurant_id.in_(restaurant_ids), Campaign.created_at >= previous_month_start, Campaign.created_at < month_start)) or 0
+    completed_decisions = db.scalar(select(func.count()).select_from(Campaign).where(Campaign.restaurant_id.in_(restaurant_ids), Campaign.approval_status.in_(("approved", "rejected")))) or 0
+    approved_decisions = db.scalar(select(func.count()).select_from(Campaign).where(Campaign.restaurant_id.in_(restaurant_ids), Campaign.approval_status == "approved")) or 0
     activity_rows = db.execute(
         select(Campaign, Restaurant.name).join(Restaurant, Campaign.restaurant_id == Restaurant.id)
-        .where(Campaign.owner_user_id == user.id, Restaurant.owner_user_id == user.id)
+        .where(Campaign.restaurant_id.in_(restaurant_ids))
         .order_by(Campaign.created_at.desc()).limit(6)
     ).all()
     activity_counts: dict[str, int] = {}
     activity_datetimes = db.scalars(
         select(Campaign.created_at).where(
-            Campaign.owner_user_id == user.id,
+            Campaign.restaurant_id.in_(restaurant_ids),
             Campaign.created_at >= datetime.combine(activity_start, datetime.min.time(), tzinfo=timezone.utc),
         )
     ).all()
@@ -52,15 +54,15 @@ def dashboard_summary(db: Session = Depends(get_db), user: User = Depends(get_cu
         for offset in range(30)
     ]
     return {
-        "total_restaurants": db.scalar(select(func.count()).select_from(Restaurant).where(Restaurant.owner_user_id == user.id)) or 0,
-        "total_menu_items": db.scalar(select(func.count()).select_from(MenuItem).join(Restaurant, MenuItem.restaurant_id == Restaurant.id).where(Restaurant.owner_user_id == user.id)) or 0,
-        "total_social_drafts": db.scalar(select(func.count()).select_from(SocialPost).where(SocialPost.owner_user_id == user.id)) or 0,
+        "total_restaurants": len(restaurant_ids),
+        "total_menu_items": db.scalar(select(func.count()).select_from(MenuItem).where(MenuItem.restaurant_id.in_(restaurant_ids))) or 0,
+        "total_social_drafts": db.scalar(select(func.count()).select_from(SocialPost).where(SocialPost.restaurant_id.in_(restaurant_ids))) or 0,
         "social_connection_status": {platform: info["status"] for platform, info in social_status.items() if platform in {"instagram", "facebook"}},
-        "total_campaigns": db.scalar(select(func.count()).select_from(Campaign).where(Campaign.owner_user_id == user.id)) or 0,
+        "total_campaigns": db.scalar(select(func.count()).select_from(Campaign).where(Campaign.restaurant_id.in_(restaurant_ids))) or 0,
         "active_campaigns": db.scalar(
-            select(func.count()).select_from(Campaign).where(Campaign.owner_user_id == user.id, Campaign.status == "running")
+            select(func.count()).select_from(Campaign).where(Campaign.restaurant_id.in_(restaurant_ids), Campaign.status == "running")
         ) or 0,
-        "awaiting_approval": db.scalar(select(func.count()).select_from(Campaign).where(Campaign.owner_user_id == user.id, Campaign.status.in_(("completed", "needs_revision")), Campaign.approval_status == "pending_human_review")) or 0,
+        "awaiting_approval": db.scalar(select(func.count()).select_from(Campaign).where(Campaign.restaurant_id.in_(restaurant_ids), Campaign.status.in_(("completed", "needs_revision")), Campaign.approval_status == "pending_human_review")) or 0,
         "approval_rate": round(approved_decisions / completed_decisions * 100, 1) if completed_decisions else None,
         "campaigns_this_month": this_month,
         "campaign_growth": round((this_month - previous_month) / previous_month * 100, 1) if previous_month else None,

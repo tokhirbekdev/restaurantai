@@ -12,6 +12,7 @@ from app.auth import get_current_user
 from app.database import get_db
 from app.models.restaurant import Approval, Campaign
 from app.models.user import User
+from app.api.workforce import accessible_restaurant_ids, restaurant_scope
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
 
@@ -35,15 +36,18 @@ def safe_csv_cell(value) -> str:
 
 @router.get("")
 def list_approvals(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    rows = db.scalars(select(Approval).where(Approval.owner_user_id == user.id).order_by(Approval.id.desc())).all()
+    restaurant_ids = accessible_restaurant_ids(db, user, "campaigns.approve")
+    rows = db.scalars(select(Approval).join(Campaign, Campaign.id == Approval.campaign_id)
+                      .where(Campaign.restaurant_id.in_(restaurant_ids)).order_by(Approval.id.desc())).all()
     return [approval_payload(row) for row in rows]
 
 
 @router.post("/campaigns/{campaign_id}", status_code=201)
 def decide_campaign(campaign_id: int, payload: ApprovalCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    campaign = db.scalar(select(Campaign).where(Campaign.id == campaign_id, Campaign.owner_user_id == user.id))
+    campaign = db.get(Campaign, campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
+    restaurant_scope(db, campaign.restaurant_id, user, "campaigns.approve")
     if campaign.status not in {"completed", "needs_revision"}:
         raise HTTPException(status_code=409, detail="Only finished campaigns can be reviewed.")
     if payload.decision == "approved" and (campaign.status != "completed" or (campaign.qa_feedback or {}).get("approved") is not True):
@@ -59,9 +63,10 @@ def decide_campaign(campaign_id: int, payload: ApprovalCreate, db: Session = Dep
 
 @router.get("/campaigns/{campaign_id}/export.csv")
 def export_campaign_csv(campaign_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    campaign = db.scalar(select(Campaign).where(Campaign.id == campaign_id, Campaign.owner_user_id == user.id))
+    campaign = db.get(Campaign, campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
+    restaurant_scope(db, campaign.restaurant_id, user, "campaigns.view")
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     writer.writerow(["campaign_id", "campaign_name", "status", "provider", "mode", "agent", "output_json"])
@@ -76,10 +81,11 @@ def export_campaign_csv(campaign_id: int, db: Session = Depends(get_db), user: U
 
 @router.get("/campaigns/{campaign_id}/email-draft.eml")
 def export_email_draft(campaign_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    campaign = db.scalar(select(Campaign).where(Campaign.id == campaign_id, Campaign.owner_user_id == user.id))
+    campaign = db.get(Campaign, campaign_id)
     if campaign is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    latest = db.scalar(select(Approval).where(Approval.campaign_id == campaign.id, Approval.owner_user_id == user.id).order_by(Approval.id.desc()).limit(1))
+    restaurant_scope(db, campaign.restaurant_id, user, "campaigns.view")
+    latest = db.scalar(select(Approval).where(Approval.campaign_id == campaign.id).order_by(Approval.id.desc()).limit(1))
     message = EmailMessage()
     message["Subject"] = f"[DRAFT - NOT SENT] Campaign briefing: {campaign.name}"
     message["X-Agency-Status"] = "DRAFT - NOT SENT"

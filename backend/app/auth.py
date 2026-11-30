@@ -194,8 +194,21 @@ def get_current_user(
         db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
     user = db.get(User, session.user_id)
-    if user is None or str(user.id) != claims["sub"]:
+    if user is None or str(user.id) != claims["sub"] or not user.is_active or not user.email_verified:
         db.delete(session)
         db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
     return user
+
+
+def get_optional_current_user(
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+) -> User | None:
+    """Return the authenticated user when a valid session is present."""
+    try:
+        return get_current_user(request, db)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            return None
+        raise

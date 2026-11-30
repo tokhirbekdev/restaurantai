@@ -15,6 +15,7 @@ from app.database import get_db
 from app.models.restaurant import Campaign, MenuCategory, MenuItem, Restaurant
 from app.models.user import User
 from app.schemas.campaign import CampaignCreate, CampaignRead
+from app.api.workforce import accessible_restaurant_ids, restaurant_scope
 
 router = APIRouter(prefix="/campaigns", tags=["campaigns"])
 logger = logging.getLogger(__name__)
@@ -136,19 +137,18 @@ def execute_campaign_job(campaign_id: int, bind, failed_agent_only: bool = False
 
 @router.get("", response_model=list[CampaignRead])
 def list_campaigns(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    restaurant_ids = accessible_restaurant_ids(db, user, "campaigns.view")
     rows = db.execute(
         select(Campaign, Restaurant.name)
         .join(Restaurant, Campaign.restaurant_id == Restaurant.id)
-        .where(Campaign.owner_user_id == user.id, Restaurant.owner_user_id == user.id)
+        .where(Campaign.restaurant_id.in_(restaurant_ids))
         .order_by(Campaign.created_at.desc())
     ).all()
     return [campaign_payload(c, name) for c, name in rows]
 
 @router.post("", response_model=CampaignRead, status_code=status.HTTP_201_CREATED)
 def create_campaign(payload: CampaignCreate, x_campaign_run_id: str | None = Header(default=None), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    restaurant = db.scalar(select(Restaurant).where(Restaurant.id == payload.restaurant_id, Restaurant.owner_user_id == user.id))
-    if not restaurant:
-        raise HTTPException(status_code=404, detail="Restaurant not found")
+    restaurant, _ = restaurant_scope(db, payload.restaurant_id, user, "campaigns.create")
     try:
         run_id = str(UUID(x_campaign_run_id)) if x_campaign_run_id else str(uuid4())
     except ValueError as exc:
@@ -160,9 +160,7 @@ def create_campaign(payload: CampaignCreate, x_campaign_run_id: str | None = Hea
 
 @router.post("/async", response_model=CampaignRead, status_code=status.HTTP_202_ACCEPTED)
 def create_campaign_async(payload: CampaignCreate, background_tasks: BackgroundTasks, x_campaign_run_id: str | None = Header(default=None), db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    restaurant = db.scalar(select(Restaurant).where(Restaurant.id == payload.restaurant_id, Restaurant.owner_user_id == user.id))
-    if not restaurant:
-        raise HTTPException(status_code=404, detail="Restaurant not found")
+    restaurant, _ = restaurant_scope(db, payload.restaurant_id, user, "campaigns.create")
     try:
         run_id = str(UUID(x_campaign_run_id)) if x_campaign_run_id else str(uuid4())
     except ValueError as exc:
@@ -176,10 +174,11 @@ def create_campaign_async(payload: CampaignCreate, background_tasks: BackgroundT
 
 @router.post("/{campaign_id}/retry", response_model=CampaignRead)
 def retry_campaign(campaign_id: int, failed_agent_only: bool = False, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.execute(select(Campaign, Restaurant).join(Restaurant).where(Campaign.id == campaign_id, Campaign.owner_user_id == user.id, Restaurant.owner_user_id == user.id)).first()
+    row = db.execute(select(Campaign, Restaurant).join(Restaurant).where(Campaign.id == campaign_id)).first()
     if not row:
         raise HTTPException(status_code=404, detail="Campaign not found")
     campaign, restaurant = row
+    restaurant_scope(db, restaurant.id, user, "campaigns.manage")
     if campaign.status == "completed":
         return campaign_payload(campaign, restaurant.name)
     if failed_agent_only and not any(
@@ -199,7 +198,7 @@ def retry_campaign(campaign_id: int, failed_agent_only: bool = False, db: Sessio
         update(Campaign)
         .where(
             Campaign.id == campaign_id,
-            Campaign.owner_user_id == user.id,
+            Campaign.restaurant_id == restaurant.id,
             or_(
                 Campaign.status.in_(("failed", "needs_revision")),
                 and_(
@@ -221,10 +220,11 @@ def retry_campaign(campaign_id: int, failed_agent_only: bool = False, db: Sessio
 
 @router.post("/{campaign_id}/retry/async", response_model=CampaignRead, status_code=status.HTTP_202_ACCEPTED)
 def retry_campaign_async(campaign_id: int, background_tasks: BackgroundTasks, failed_agent_only: bool = False, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.execute(select(Campaign, Restaurant).join(Restaurant).where(Campaign.id == campaign_id, Campaign.owner_user_id == user.id, Restaurant.owner_user_id == user.id)).first()
+    row = db.execute(select(Campaign, Restaurant).join(Restaurant).where(Campaign.id == campaign_id)).first()
     if not row:
         raise HTTPException(status_code=404, detail="Campaign not found")
     campaign, restaurant = row
+    restaurant_scope(db, restaurant.id, user, "campaigns.manage")
     if campaign.status == "completed":
         return campaign_payload(campaign, restaurant.name)
     if failed_agent_only and not any(step.get("status") == "failed" and step.get("agent") in AGENT_DEFINITIONS for step in (campaign.workflow_progress or [])):
@@ -237,7 +237,7 @@ def retry_campaign_async(campaign_id: int, background_tasks: BackgroundTasks, fa
         campaign.approval_status = "pending_human_review"
     stale_before = now - RUN_LEASE_TIMEOUT
     claim = db.execute(
-        update(Campaign).where(Campaign.id == campaign_id, Campaign.owner_user_id == user.id,
+        update(Campaign).where(Campaign.id == campaign_id, Campaign.restaurant_id == restaurant.id,
             or_(Campaign.status.in_(("failed", "needs_revision")), and_(Campaign.status == "running", or_(Campaign.run_started_at.is_(None), Campaign.run_started_at < stale_before))))
         .values(status="running", run_started_at=now).execution_options(synchronize_session=False)
     )
@@ -251,11 +251,11 @@ def retry_campaign_async(campaign_id: int, background_tasks: BackgroundTasks, fa
 
 @router.put("/{campaign_id}", response_model=CampaignRead)
 def update_campaign(campaign_id: int, payload: CampaignCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    campaign = db.scalar(select(Campaign).where(Campaign.id == campaign_id, Campaign.owner_user_id == user.id))
+    campaign = db.get(Campaign, campaign_id)
     if campaign is None: raise HTTPException(status_code=404, detail="Campaign not found")
+    restaurant_scope(db, campaign.restaurant_id, user, "campaigns.manage")
     if campaign.status == "running": raise HTTPException(status_code=409, detail="A running campaign cannot be edited")
-    restaurant = db.scalar(select(Restaurant).where(Restaurant.id == payload.restaurant_id, Restaurant.owner_user_id == user.id))
-    if restaurant is None: raise HTTPException(status_code=404, detail="Restaurant not found")
+    restaurant, _ = restaurant_scope(db, payload.restaurant_id, user, "campaigns.manage")
     for key, value in payload.model_dump().items(): setattr(campaign, key, value)
     campaign.run_id = str(uuid4()); campaign.status = "draft"; campaign.approval_status = "pending_human_review"
     campaign.agent_outputs = {}; campaign.workflow_progress = []; campaign.qa_feedback = {}
@@ -264,27 +264,30 @@ def update_campaign(campaign_id: int, payload: CampaignCreate, db: Session = Dep
 
 @router.delete("/{campaign_id}", status_code=204)
 def delete_campaign(campaign_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    campaign = db.scalar(select(Campaign).where(Campaign.id == campaign_id, Campaign.owner_user_id == user.id))
+    campaign = db.get(Campaign, campaign_id)
     if campaign is None: raise HTTPException(status_code=404, detail="Campaign not found")
+    restaurant_scope(db, campaign.restaurant_id, user, "campaigns.manage")
     if campaign.status == "running": raise HTTPException(status_code=409, detail="A running campaign cannot be deleted")
     db.delete(campaign); db.commit(); return Response(status_code=204)
 
 @router.get("/{campaign_id}", response_model=CampaignRead)
 def get_campaign(campaign_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    row = db.execute(select(Campaign, Restaurant.name).join(Restaurant).where(Campaign.id == campaign_id, Campaign.owner_user_id == user.id, Restaurant.owner_user_id == user.id)).first()
+    row = db.execute(select(Campaign, Restaurant.name, Restaurant.id).join(Restaurant).where(Campaign.id == campaign_id)).first()
     if not row:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    return campaign_payload(*row)
+    restaurant_scope(db, row[2], user, "campaigns.view")
+    return campaign_payload(row[0], row[1])
 
 @router.get("/runs/{run_id}", response_model=CampaignRead)
 def get_campaign_run(run_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     row = db.execute(
-        select(Campaign, Restaurant.name)
+        select(Campaign, Restaurant.name, Restaurant.id)
         .join(Restaurant)
-        .where(Campaign.run_id == str(run_id), Campaign.owner_user_id == user.id, Restaurant.owner_user_id == user.id)
+        .where(Campaign.run_id == str(run_id))
     ).first()
     if not row:
         raise HTTPException(status_code=404, detail="Campaign run not found")
-    return campaign_payload(*row)
+    restaurant_scope(db, row[2], user, "campaigns.view")
+    return campaign_payload(row[0], row[1])
 
 

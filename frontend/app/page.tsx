@@ -3,12 +3,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { API, apiFetch, readApiError, readApiJson } from "@/lib/api";
+import { AgentManagementPage, EmployeeManagementPage, WorkforceTasksPage } from "./WorkforcePages";
+import PlatformAdminPage from "./PlatformAdminPage";
 import {
   ArrowLeft, ArrowRight, ArrowUpRight, Bell, CalendarDays, CalendarCheck,
   Check, ChevronRight, CircleHelp, ClipboardCheck,
   Compass, FileText, Globe2, Instagram, LayoutDashboard, LoaderCircle,
   MapPin, Megaphone, Menu, MoreHorizontal, Plus, Search, Settings, MessageCircle,
-  Sparkles, Store, Target, Trash2, TrendingUp, Users, WandSparkles, X, QrCode, MessageSquare, Share2,
+  ShieldCheck, Sparkles, Store, Target, Trash2, TrendingUp, Users, WandSparkles, X, QrCode, MessageSquare, Share2,
 } from "lucide-react";
 
 type Restaurant = {
@@ -19,9 +21,10 @@ type Restaurant = {
 };
 type RestaurantDraft = Omit<Restaurant, "id" | "created_at">;
 type Summary = { total_restaurants: number; total_menu_items: number; total_social_drafts: number; social_connection_status: Record<string,string>; total_campaigns: number; active_campaigns: number; awaiting_approval: number | null; approval_rate: number | null; campaigns_this_month: number; campaign_growth: number | null; campaign_activity: { date: string; campaigns: number }[]; activity: { id: number; kind: string; title: string; restaurant: string; time: string }[] };
-type Section = "Overview" | "Restaurants" | "Menus" | "Menu AI" | "Restaurant Assistant" | "QR Menu" | "AI Agents" | "Campaigns" | "Approvals" | "Content Studio" | "Social Media" | "Analytics" | "Reports" | "Reviews" | "Reservations" | "Integrations" | "Settings";
+type Section = "Platform Admin" | "Overview" | "Restaurants" | "Menus" | "Menu AI" | "Restaurant Assistant" | "QR Menu" | "AI Agents" | "Employees" | "Tasks" | "Campaigns" | "Approvals" | "Content Studio" | "Social Media" | "Analytics" | "Reports" | "Reviews" | "Reservations" | "Integrations" | "Settings";
 
 const nav: { label: Section; icon: typeof LayoutDashboard; group: string }[] = [
+  { label: "Platform Admin", icon: ShieldCheck, group: "PLATFORM" },
   { label: "Overview", icon: LayoutDashboard, group: "WORKSPACE" },
   { label: "Restaurants", icon: Store, group: "WORKSPACE" },
   { label: "Menus", icon: Menu, group: "WORKSPACE" },
@@ -29,6 +32,8 @@ const nav: { label: Section; icon: typeof LayoutDashboard; group: string }[] = [
   { label: "Restaurant Assistant", icon: MessageCircle, group: "WORKSPACE" },
   { label: "QR Menu", icon: QrCode, group: "WORKSPACE" },
   { label: "AI Agents", icon: Sparkles, group: "AI WORKSPACE" },
+  { label: "Employees", icon: Users, group: "PEOPLE & WORKFORCE" },
+  { label: "Tasks", icon: ClipboardCheck, group: "PEOPLE & WORKFORCE" },
   { label: "Campaigns", icon: Megaphone, group: "AI WORKSPACE" },
   { label: "Approvals", icon: ClipboardCheck, group: "AI WORKSPACE" },
   { label: "Content Studio", icon: WandSparkles, group: "AI WORKSPACE" },
@@ -73,11 +78,13 @@ function socialUrl(name: string, value: string) {
 
 export default function Dashboard() {
   const router = useRouter();
-  const [currentUser, setCurrentUser] = useState<{ id: number; email: string } | null>(null);
+  const [currentUser, setCurrentUser] = useState<{ id: number; email: string; full_name: string; role: string; roles: string[] } | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState("");
   const [authRetry, setAuthRetry] = useState(0);
   const [section, setSection] = useState<Section>(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("section") === "Social Media" ? "Social Media" : "Overview");
+  const [workforceOnly, setWorkforceOnly] = useState(false);
+  const [workforcePermissions, setWorkforcePermissions] = useState<string[]>([]);
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [busy, setBusy] = useState(true);
@@ -107,7 +114,33 @@ export default function Dashboard() {
       const [r, s] = await Promise.all([apiFetch(`${API}/restaurants`), apiFetch(`${API}/dashboard/summary`)]);
       const failed = [r, s].find((response) => !response.ok);
       if (failed) throw new Error(`The workspace API returned HTTP ${failed.status}.`);
-      setRestaurants(await r.json()); setSummary(await s.json());
+      const restaurantRows = await r.json() as Restaurant[];
+      setRestaurants(restaurantRows); setSummary(await s.json());
+      const contexts = await Promise.all(restaurantRows.map(async (restaurant) => {
+        try {
+          const response = await apiFetch(`${API}/workforce/context?restaurant_id=${restaurant.id}`);
+          return response.ok ? await response.json() as { role: string; permissions: string[] } : null;
+        } catch { return null; }
+      }));
+      const access = contexts.filter((context): context is { role: string; permissions: string[] } => context !== null);
+      if (access.length > 0 && !access.some((context) => context.role === "business_owner")) {
+        const permissions = [...new Set(access.flatMap((context) => context.permissions || []))];
+        const allowed: Section[] = ["Overview"];
+        const permissionBySection: Partial<Record<Section, string>> = {
+          Restaurants: "restaurants.view", Menus: "menus.view", "Menu AI": "ai.execute", "Restaurant Assistant": "ai.execute",
+          "QR Menu": "menus.view", "AI Agents": "agents.view", Employees: "employees.view", Tasks: "tasks.view",
+          Campaigns: "campaigns.view", Approvals: "campaigns.approve", "Content Studio": "campaigns.view",
+          "Social Media": "social.view", Analytics: "reports.view", Reports: "reports.view", Reviews: "operations.view",
+          Reservations: "operations.view", Integrations: "social.manage",
+        };
+        for (const [label, permission] of Object.entries(permissionBySection)) if (permissions.includes(permission)) allowed.push(label as Section);
+        setWorkforceOnly(true);
+        setWorkforcePermissions(permissions);
+        setSection((current) => allowed.includes(current) ? current : "Overview");
+      } else {
+        setWorkforceOnly(false);
+        setWorkforcePermissions([]);
+      }
     } catch (reason) {
       setError(reason instanceof TypeError
         ? `Unable to reach the RestaurantAI API at ${API}. Check the backend address and refresh.`
@@ -136,9 +169,10 @@ export default function Dashboard() {
         setAuthError(`The RestaurantAI backend returned HTTP ${response.status} while checking your session.`);
         return;
       }
-      const user = await response.json();
+      const user = await response.json() as { id: number; email: string; full_name: string; role: string; roles: string[] };
       setCurrentUser(user);
-      void loadData();
+      if (user.role === "SUPER_ADMIN") setSection("Platform Admin");
+      await loadData();
     }).catch((reason: unknown) => {
       setAuthError(reason instanceof TypeError
         ? `Unable to reach the RestaurantAI backend at ${API}. Start FastAPI at http://127.0.0.1:8000, then retry.`
@@ -156,6 +190,18 @@ export default function Dashboard() {
   }
 
   const filteredRestaurants = useMemo(() => restaurants.filter((r) => `${r.name} ${r.restaurant_type} ${r.location} ${r.description}`.toLowerCase().includes(query.toLowerCase()) && (restaurantType === "All types" || r.restaurant_type === restaurantType)).sort((a,b)=>restaurantSort==="name"?a.name.localeCompare(b.name):restaurantSort==="type"?a.restaurant_type.localeCompare(b.restaurant_type):b.id-a.id), [restaurants, query, restaurantType, restaurantSort]);
+  const visibleNav = useMemo(() => {
+    if (currentUser?.role === "SUPER_ADMIN") return nav.filter((item) => item.label === "Platform Admin" || item.label === "Settings");
+    if (!workforceOnly) return nav.filter((item) => item.label !== "Platform Admin");
+    const permissionBySection: Partial<Record<Section, string>> = {
+      Restaurants: "restaurants.view", Menus: "menus.view", "Menu AI": "ai.execute", "Restaurant Assistant": "ai.execute",
+      "QR Menu": "menus.view", "AI Agents": "agents.view", Employees: "employees.view", Tasks: "tasks.view",
+      Campaigns: "campaigns.view", Approvals: "campaigns.approve", "Content Studio": "campaigns.view",
+      "Social Media": "social.view", Analytics: "reports.view", Reports: "reports.view", Reviews: "operations.view",
+      Reservations: "operations.view", Integrations: "social.manage",
+    };
+    return nav.filter((item) => item.label === "Overview" || item.label === "Settings" || Boolean(permissionBySection[item.label] && workforcePermissions.includes(permissionBySection[item.label]!)));
+  }, [currentUser?.role, workforceOnly, workforcePermissions]);
   function notify(message: string) { setToast(message); window.setTimeout(() => setToast(""), 3000); }
   function beginCreate() { setSelected(null); setLogoFile(null); setCoverFile(null); setImagePreviews({logo:"",cover:""}); setDraft({ ...defaultDraft, social_links: { ...defaultDraft.social_links } }); setModal("create"); }
   function beginEdit(r: Restaurant) { setSelected(r); setLogoFile(null); setCoverFile(null); setImagePreviews({logo:"",cover:""}); setDraft({ ...defaultDraft, ...r, social_links: { instagram: r.social_links?.instagram || "", facebook: r.social_links?.facebook || "", tiktok: r.social_links?.tiktok || "" } }); setModal("edit"); }
@@ -208,23 +254,26 @@ export default function Dashboard() {
     {mobileNav && <button className="mobile-scrim" aria-label="Close menu" onClick={() => setMobileNav(false)} />}
     <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`}>
       <div className="brand"><div className="brand-symbol"><Sparkles size={17} strokeWidth={2.1} /></div><span>restaurant<span className="brand-ai">ai</span></span><button className="icon-button mobile-close" onClick={() => setMobileNav(false)} aria-label="Close navigation"><X size={18} /></button></div>
-      <div className="workspace-switch" aria-label="Personal workspace"><div className="workspace-mark">{initials(currentUser?.email || "U")[0]}</div><span className="workspace-copy"><b>{currentUser?.email.split("@")[0] || "Your workspace"}</b><small>Personal workspace</small></span></div>
+      <div className="workspace-switch" aria-label={workforceOnly ? "Restaurant team workspace" : "Personal workspace"}><div className="workspace-mark">{initials(currentUser?.email || "U")[0]}</div><span className="workspace-copy"><b>{currentUser?.email.split("@")[0] || "Your workspace"}</b><small>{workforceOnly ? "Restaurant team" : "Personal workspace"}</small></span></div>
       <nav className="main-nav" aria-label="Main navigation">
-        {nav.map((item, index) => { const Icon = item.icon; const prev = nav[index - 1]; return <div key={item.label}>{item.group && item.group !== prev?.group && <div className="nav-group-label">{item.group}</div>}<button onClick={() => { setSection(item.label); setMobileNav(false); }} className={`nav-link ${section === item.label ? "active" : ""}`}><Icon size={17} strokeWidth={1.75} /><span>{item.label}</span></button></div>; })}
+        {visibleNav.map((item, index) => { const Icon = item.icon; const prev = visibleNav[index - 1]; return <div key={item.label}>{item.group && item.group !== prev?.group && <div className="nav-group-label">{item.group}</div>}<button onClick={() => { setSection(item.label); setMobileNav(false); }} className={`nav-link ${section === item.label ? "active" : ""}`}><Icon size={17} strokeWidth={1.75} /><span>{item.label}</span></button></div>; })}
       </nav>
-      <div className="sidebar-bottom"><div className="usage-card"><div className="usage-heading"><span>Workspace activity</span><span>{summary?.total_campaigns ?? "—"}</span></div><p>{summary?.awaiting_approval ?? 0} campaign{summary?.awaiting_approval === 1 ? "" : "s"} awaiting review</p><button onClick={() => setSection("Campaigns")}>View campaigns <ArrowUpRight size={13} /></button></div><div className="help-link" aria-label="Help and support coming soon"><CircleHelp size={17} /> Help & support <span className="coming-soon">Coming soon</span></div><button className="profile-row account-profile-button" onClick={() => setAccountOpen(true)}><div className="profile-avatar">{initials(currentUser?.email || "User")}</div><div className="profile-copy"><b>{currentUser?.email}</b><small>Signed in</small></div><MoreHorizontal size={18} /></button></div>
+      <div className="sidebar-bottom">{workforceOnly ? <div className="usage-card"><div className="usage-heading"><span>Team workspace</span><span>Active</span></div><p>Your access is limited to assigned restaurant workforce tools.</p></div> : <div className="usage-card"><div className="usage-heading"><span>Workspace activity</span><span>{summary?.total_campaigns ?? "—"}</span></div><p>{summary?.awaiting_approval ?? 0} campaign{summary?.awaiting_approval === 1 ? "" : "s"} awaiting review</p><button onClick={() => setSection("Campaigns")}>View campaigns <ArrowUpRight size={13} /></button></div>}<div className="help-link" aria-label="Help and support coming soon"><CircleHelp size={17} /> Help & support <span className="coming-soon">Coming soon</span></div><button className="profile-row account-profile-button" onClick={() => setAccountOpen(true)}><div className="profile-avatar">{initials(currentUser?.email || "User")}</div><div className="profile-copy"><b>{currentUser?.email}</b><small>Signed in</small></div><MoreHorizontal size={18} /></button></div>
     </aside>
     <section className="main-area">
       <header className="topbar"><button className="icon-button mobile-menu" aria-label="Open navigation" onClick={() => setMobileNav(true)}><Menu size={20} /></button><div className="breadcrumb">Workspace <ChevronRight size={13} /><span>{section}</span></div><div className="topbar-actions"><div className="topbar-date"><CalendarDays size={15} /><span>{today || " "}</span></div><button className="icon-button notification-button" aria-label="Notifications" title="Notifications" onClick={() => setNoticeOpen(true)}><Bell size={17} /><i /></button><button className="topbar-avatar account-avatar-button" aria-label="Open account profile" onClick={() => setAccountOpen(true)}>{initials(currentUser?.email || "User")}</button></div></header>
       <div className="page-content">
         {error && <div className="error-banner"><span>{error}</span><button onClick={() => { setError(""); void loadData(); }}>Retry</button></div>}
-        {section === "Overview" && <Overview summary={summary} restaurants={restaurants} busy={busy} userName={currentUser?.email.split("@")[0] || "there"} onAdd={beginCreate} onBrowse={() => setSection("Restaurants")} onAgents={() => setSection("AI Agents")} onCampaigns={() => setSection("Campaigns")} onSocial={() => setSection("Social Media")} onView={openRestaurant} />}
+        {section === "Platform Admin" && currentUser?.role === "SUPER_ADMIN" && <PlatformAdminPage />}
+        {section === "Overview" && (workforceOnly ? <WorkforceDashboard role={currentUser?.role || "EMPLOYEE"} userName={currentUser?.full_name || currentUser?.email.split("@")[0] || "there"} restaurants={restaurants} permissions={workforcePermissions} onTasks={() => setSection("Tasks")} onEmployees={() => setSection("Employees")} onAgents={() => setSection("AI Agents")} onReports={() => setSection("Reports")} /> : <Overview summary={summary} restaurants={restaurants} busy={busy} userName={currentUser?.full_name || currentUser?.email.split("@")[0] || "there"} onAdd={beginCreate} onBrowse={() => setSection("Restaurants")} onAgents={() => setSection("AI Agents")} onCampaigns={() => setSection("Campaigns")} onSocial={() => setSection("Social Media")} onView={openRestaurant} />)}
         {section === "Restaurants" && <RestaurantsPage restaurants={filteredRestaurants} restaurantTypes={[...new Set(restaurants.map((r) => r.restaurant_type))].sort()} query={query} setQuery={setQuery} restaurantType={restaurantType} setRestaurantType={setRestaurantType} sort={restaurantSort} setSort={setRestaurantSort} onAdd={beginCreate} onSamples={()=>void addSamples()} onView={openRestaurant} onEdit={beginEdit} onDelete={(r) => { setSelected(r); setError(""); setDialogError(""); setModal("delete"); }} busy={busy} />}
         {section === "Menus" && <WorkspaceRecords section="Menus" restaurants={restaurants} />}
         {section === "Menu AI" && <MenuAIPage restaurants={restaurants} />}
         {section === "Restaurant Assistant" && <RestaurantAssistantPage restaurants={restaurants} />}
         {section === "QR Menu" && <WorkspaceRecords section="QR Menu" restaurants={restaurants} />}
-        {section === "AI Agents" && <AgentsPage />}
+        {section === "AI Agents" && <><AgentManagementPage restaurants={restaurants} />{!workforceOnly && <AgentWorkflowRunner />}</>}
+        {section === "Employees" && <EmployeeManagementPage restaurants={restaurants} />}
+        {section === "Tasks" && <WorkforceTasksPage restaurants={restaurants} />}
         {section === "Campaigns" && <CampaignsPage onMutation={() => { void loadData(); }} />}
         {section === "Approvals" && <ApprovalsPage />}
         {section === "Content Studio" && <ContentStudioPage />}
@@ -234,7 +283,7 @@ export default function Dashboard() {
         {section === "Reviews" && <ReviewsPage restaurants={restaurants} />}
         {section === "Reservations" && <ReservationsPage restaurants={restaurants} />}
         {section === "Reports" && <ReportsPage />}
-        {section === "Settings" && <SettingsPage email={currentUser?.email || ""} onLogout={() => void logout()} />}
+        {section === "Settings" && <SettingsPage email={currentUser?.email || ""} fullName={currentUser?.full_name || ""} role={currentUser?.role || ""} onLogout={() => void logout()} />}
       </div>
     </section>
     {modal && <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) setModal(null); }}>
@@ -249,6 +298,46 @@ export default function Dashboard() {
 }
 
 function Field({ label, required, wide, children }: { label: string; required?: boolean; wide?: boolean; children: React.ReactNode }) { return <label className={`field ${wide ? "field-wide" : ""}`}><span>{label}{required && <i> *</i>}</span>{children}</label>; }
+
+function WorkforceDashboard({ role, userName, restaurants, permissions, onTasks, onEmployees, onAgents, onReports }: { role: string; userName: string; restaurants: Restaurant[]; permissions: string[]; onTasks: () => void; onEmployees: () => void; onAgents: () => void; onReports: () => void }) {
+  const [tasks, setTasks] = useState<{ id: number; title: string; status: string; restaurant_id: number; priority: string }[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const canViewTasks = permissions.includes("tasks.view");
+  useEffect(() => {
+    if (!canViewTasks) { setTasks([]); return; }
+    let cancelled = false;
+    setLoading(true); setError("");
+    void Promise.all(restaurants.map(async (restaurant) => {
+      const response = await apiFetch(`${API}/workforce/tasks?restaurant_id=${restaurant.id}`);
+      if (response.status === 403 || response.status === 404) return [];
+      if (!response.ok) throw new Error("Could not load assigned task totals.");
+      return await response.json() as { id: number; title: string; status: string; restaurant_id: number; priority: string }[];
+    })).then((rows) => { if (!cancelled) setTasks(rows.flat()); })
+      .catch((reason: unknown) => { if (!cancelled) setError(reason instanceof Error ? reason.message : "Could not load assigned task totals."); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [canViewTasks, restaurants]);
+  const roleLabel = role === "RESTAURANT_ADMIN" ? "Restaurant Admin" : role === "DEPARTMENT_MANAGER" ? "Department Manager" : role === "EMPLOYEE" ? "Employee" : "Restaurant Team";
+  const openTasks = tasks.filter((task) => ["pending", "in_progress"].includes(task.status)).length;
+  const reviewTasks = tasks.filter((task) => task.status === "in_review").length;
+  const actions = [
+    canViewTasks && { label: "View assigned tasks", permission: "tasks.view", onClick: onTasks },
+    permissions.includes("employees.view") && { label: "Manage team", permission: "employees.view", onClick: onEmployees },
+    permissions.includes("agents.view") && { label: "AI workforce", permission: "agents.view", onClick: onAgents },
+    permissions.includes("reports.view") && { label: "View reports", permission: "reports.view", onClick: onReports },
+  ].filter((action): action is { label: string; permission: string; onClick: () => void } => Boolean(action));
+  return <div className="campaign-page">
+    <div className="welcome-row"><div><div className="eyebrow">RESTAURANT WORKSPACE <span className="eyebrow-dot" /> {roleLabel.toUpperCase()}</div><h1>{roleLabel} dashboard</h1><p className="page-subtitle">Welcome, {userName}. Your view follows your restaurant membership and assigned permissions.</p></div></div>
+    {error && <div className="campaign-error" role="alert">{error}</div>}
+    <div className="analytics-small-grid">
+      <div className="panel analytics-small"><span>WORKSPACES</span><b>{restaurants.length}</b><i>Restaurants you can access</i><Store size={17} /></div>
+      {canViewTasks && <div className="panel analytics-small"><span>OPEN TASKS</span><b>{loading ? "…" : openTasks}</b><i>Pending or in progress</i><ClipboardCheck size={17} /></div>}
+      {canViewTasks && <div className="panel analytics-small"><span>IN REVIEW</span><b>{loading ? "…" : reviewTasks}</b><i>Waiting for a review decision</i><ShieldCheck size={17} /></div>}
+    </div>
+    {actions.length ? <section className="campaign-panel-card"><span className="campaign-overline">YOUR PERMITTED TOOLS</span><h2>Continue your work</h2><div className="dialog-actions">{actions.map((action) => <button className="button-secondary" key={action.permission} onClick={action.onClick}>{action.label}</button>)}</div></section> : <div className="campaign-empty"><h3>No workspace tools are assigned yet</h3><p>Ask a restaurant manager to assign your account tasks or permissions.</p></div>}
+  </div>;
+}
 
 function Overview({ summary, restaurants, busy, userName, onAdd, onBrowse, onAgents, onCampaigns, onSocial, onView }: { summary: Summary | null; restaurants: Restaurant[]; busy: boolean; userName: string; onAdd: () => void; onBrowse: () => void; onAgents: () => void; onCampaigns: () => void; onSocial: () => void; onView: (r: Restaurant) => void }) {
   const series = summary?.campaign_activity || [];
@@ -380,12 +469,160 @@ function RestaurantAssistantPage({ restaurants }: { restaurants: Restaurant[] })
   return <><div className="welcome-row"><div><div className="eyebrow">RESTAURANT TOOLS</div><h1>Restaurant Assistant</h1><p className="page-subtitle">Ask about the selected restaurant and its available menu. Answers use profile data and menu details.</p></div>{provider && <span className="illustrative-badge">{provider}</span>}</div><section className="panel"><Field label="Restaurant"><select value={restaurantId} onChange={e => { setRestaurantId(e.target.value); setMessages([]); setError(""); }}><option value="">Choose a restaurant</option>{restaurants.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select></Field><div className="agent-run-results" aria-live="polite">{messages.length === 0 ? <p className="profile-muted">Ask about menu items, location, brand details, or help drafting a response.</p> : messages.map((entry, index) => <article className="operation-row" key={`${index}-${entry.role}`}><b>{entry.role === "user" ? "You" : "Assistant"}</b><p>{entry.content}</p></article>)}{busy && <p>Thinking…</p>}</div>{error && <div className="campaign-error" role="alert">{error}</div>}<form className="social-form-grid" onSubmit={send}><label className="field field-wide"><span>Your question</span><textarea rows={3} maxLength={4000} value={message} onChange={e => setMessage(e.target.value)} placeholder="What vegetarian mains are on our menu?" required /></label><button className="button-primary" disabled={busy || !restaurantId || !message.trim()}>{busy ? "Sending…" : "Ask assistant"}</button></form></section></>;
 }
 
-function AgentsPage() {
+type AgentExecutionResult = {
+  id: number; restaurant_id: number; agent: string; status: string; provider: string; mode: string;
+  inputs: Record<string, unknown>; output: Record<string, unknown>; error: string;
+  workflow_id: string; created_at: string;
+};
+
+const agentOutputFields: Record<string, { key: string; label: string; variant?: "lead" | "list" | "status" }[]> = {
+  "Marketing Strategist": [
+    { key: "strategy", label: "Strategy", variant: "lead" }, { key: "audiences", label: "Audiences", variant: "list" },
+    { key: "channels", label: "Channels", variant: "list" }, { key: "objectives", label: "Objectives", variant: "list" },
+    { key: "plan", label: "Plan", variant: "list" },
+  ],
+  "Content Creator": [
+    { key: "caption", label: "Caption", variant: "lead" }, { key: "hashtags", label: "Hashtags", variant: "list" },
+    { key: "short_description", label: "Short description" }, { key: "language", label: "Language", variant: "status" },
+  ],
+  "Social Media Manager": [
+    { key: "calendar", label: "Draft content calendar", variant: "list" }, { key: "cadence", label: "Cadence" },
+    { key: "draft_status", label: "Draft status", variant: "status" },
+  ],
+  "SEO Specialist": [
+    { key: "title", label: "Search title", variant: "lead" }, { key: "description", label: "Search description" },
+    { key: "keywords", label: "Keywords", variant: "list" }, { key: "recommendations", label: "Recommendations", variant: "list" },
+  ],
+  "Campaign Manager": [
+    { key: "campaign_name", label: "Campaign name", variant: "lead" }, { key: "objective", label: "Objective" },
+    { key: "audience", label: "Audience" }, { key: "budget_allocation", label: "Budget allocation", variant: "list" },
+    { key: "milestones", label: "Milestones", variant: "list" }, { key: "status", label: "Campaign status", variant: "status" },
+  ],
+  "Data Analyst": [
+    { key: "observations", label: "Observations", variant: "list" }, { key: "trends", label: "Trends", variant: "list" },
+    { key: "limitations", label: "Limitations", variant: "list" }, { key: "recommendations", label: "Recommendations", variant: "list" },
+  ],
+  "Quality Assurance": [
+    { key: "approved", label: "Review decision", variant: "status" }, { key: "score", label: "Review score" },
+    { key: "issues", label: "Issues", variant: "list" }, { key: "recommendations", label: "Recommendations", variant: "list" },
+  ],
+};
+
+function AgentOutputField({ field, value }: { field: { key: string; label: string; variant?: "lead" | "list" | "status" }; value: unknown }) {
+  if (value === undefined || value === null) return null;
+  const className = ["agent-output-field", field.variant === "lead" ? "agent-output-lead" : "", field.variant === "status" ? "agent-output-status-field" : ""].filter(Boolean).join(" ");
+  return <section className={className} key={field.key}>
+    <h4>{field.label}</h4>
+    <div className={field.variant === "list" ? "agent-output-list" : "agent-output-value"}><StructuredValue value={value} /></div>
+  </section>;
+}
+
+function AgentOutputView({ execution }: { execution: AgentExecutionResult }) {
+  const output = execution.output && typeof execution.output === "object" && !Array.isArray(execution.output) ? execution.output : {};
+  if (execution.agent === "Designer") {
+    const imageGenerated = output.image_generated === true;
+    const imageUrl = typeof output.image_url === "string" && output.image_url.trim() ? output.image_url : "";
+    const concepts = output.concepts;
+    const providerStatus = typeof output.provider_status === "string" ? output.provider_status : "";
+    return <div className="agent-output-layout">
+      {imageUrl && imageGenerated ? <img className="social-image-preview agent-output-image" src={imageUrl} alt="Generated campaign visual" /> : execution.status === "running" ? <div className="agent-image-state" role="status">Designer is still working. Image status is not available yet.</div> : imageGenerated ? <div className="agent-image-state">The execution reports an image, but no image URL was returned.</div> : output.image_generated === false ? <div className="agent-image-state">No image was generated for this run.</div> : <div className="agent-image-state">Image generation status was not returned for this execution.</div>}
+      {providerStatus && <p className="agent-output-note">{providerStatus}</p>}
+      {concepts !== undefined && <AgentOutputField field={{ key: "concepts", label: "Visual concepts", variant: "list" }} value={concepts} />}
+      {output.image_prompts !== undefined && <AgentOutputField field={{ key: "image_prompts", label: "Image prompts", variant: "list" }} value={output.image_prompts} />}
+    </div>;
+  }
+  const fields = agentOutputFields[execution.agent] || [];
+  const presentFields = fields.filter((field) => output[field.key] !== undefined && output[field.key] !== null);
+  if (presentFields.length === 0) {
+    return <p className="agent-output-empty">{execution.status === "running" ? "This agent is working. Its output will appear when available." : "No presentation fields were returned for this execution."}</p>;
+  }
+  return <div className={`agent-output-layout agent-output-grid ${execution.agent === "Content Creator" ? "agent-output-content" : ""}`}>
+    {presentFields.map((field) => <AgentOutputField key={field.key} field={field} value={output[field.key]} />)}
+  </div>;
+}
+
+function AgentWorkflowRunner() {
   const { status, statusError } = useProviderStatus();
-  const [restaurants, setRestaurants] = useState<Restaurant[]>([]); const [restaurantId, setRestaurantId] = useState(""); const [objective, setObjective] = useState("Grow local awareness"); const [audience, setAudience] = useState(""); const [budget, setBudget] = useState("500"); const [running, setRunning] = useState(false); const [result, setResult] = useState<Record<string, unknown> | null>(null); const [error, setError] = useState("");
-  useEffect(() => { void apiFetch(`${API}/restaurants`).then(r=>r.json()).then((rows:Restaurant[])=>{setRestaurants(rows);if(rows[0]){setRestaurantId(String(rows[0].id));setAudience(rows[0].target_audience||"Local diners");}}); }, []);
-  async function runWorkflow(e:React.FormEvent){e.preventDefault();setRunning(true);setError("");setResult(null);try{const res=await apiFetch(`${API}/agents/workflow`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({restaurant_id:Number(restaurantId),inputs:{objective,target_audience:audience,budget:Number(budget),brief:objective,platform:"instagram",language:restaurants.find(x=>x.id===Number(restaurantId))?.preferred_language||"English",start_date:new Date().toISOString().slice(0,10),end_date:new Date(Date.now()+30*86400000).toISOString().slice(0,10)}})});if(!res.ok)throw await readApiError(res,"Could not run the agent workflow.");const data=await readApiJson<Record<string, unknown>>(res,"Could not run the agent workflow.");setResult(data);}catch(err){setError(err instanceof Error?err.message:"Workflow failed");}finally{setRunning(false);}}
-  return <><div className="welcome-row"><div><div className="eyebrow">WORKSPACE <span className="eyebrow-dot" /> YOUR AI TEAM</div><h1>Eight specialist agents</h1><p className="page-subtitle">Run any connected agent workflow for your restaurant. Each result is validated and saved to your account.</p></div><span className="illustrative-badge"><Sparkles size={13} /> {status ? `${status.provider} · ${status.mode}` : "Checking provider"}</span></div>{statusError&&<div className="campaign-error">{statusError}</div>}<form className="panel campaign-form-grid" onSubmit={runWorkflow}><Field label="Restaurant" required><select value={restaurantId} onChange={e=>setRestaurantId(e.target.value)} required><option value="">Choose a restaurant</option>{restaurants.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}</select></Field><Field label="Campaign objective"><input value={objective} onChange={e=>setObjective(e.target.value)} required/></Field><Field label="Target audience"><input value={audience} onChange={e=>setAudience(e.target.value)} required/></Field><Field label="Budget"><input type="number" min="0" value={budget} onChange={e=>setBudget(e.target.value)}/></Field><button className="button-primary" disabled={running||!restaurantId}><Sparkles size={15}/>{running?"Running agents…":"Run coordinated workflow"}</button></form>{error&&<div className="campaign-error">{error}</div>}<div className="agents-grid">{agentList.map((a,i)=><div className="panel agent-card" key={a.name}><div className="agent-card-top"><div className={`agent-avatar large ${a.color}`}>{a.initials}</div><span className="agent-number">0{i+1}</span></div><h3>{a.name}</h3><p>{a.role}</p><div className="agent-card-foot"><span><i/> {a.state}</span><span>AI execution</span></div></div>)}</div>{result&&<section className="panel"><h2>Workflow {String(result.status)}</h2><div className="agent-run-results">{(result.executions as {id:number;agent:string;status:string;error:string;output:Record<string,unknown>}[]).map((x)=><details key={x.id}><summary>{x.agent} · {x.status}</summary>{x.error&&<p>{x.error}</p>}{x.output.image_generated===true&&typeof x.output.image_url==="string"&&<img className="social-image-preview" src={x.output.image_url} alt="AI-generated campaign visual"/>}<pre>{JSON.stringify(x.output,null,2)}</pre></details>)}</div><a className="button-secondary" href={`${API}/agents/executions?restaurant_id=${restaurantId}`} target="_blank">View saved execution history</a></section>}<div className="bottom-note"><Sparkles size={14}/><span>Simulation mode does not generate images or claim live results. Gemini image generation runs only when AI_PROVIDER=gemini and GEMINI_API_KEY is configured.</span></div></>;
+  const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
+  const [restaurantId, setRestaurantId] = useState("");
+  const [objective, setObjective] = useState("Grow local awareness");
+  const [audience, setAudience] = useState("");
+  const [budget, setBudget] = useState("500");
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState<Record<string, unknown> | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    void apiFetch(`${API}/restaurants`).then((response) => response.json()).then((rows: Restaurant[]) => {
+      setRestaurants(rows);
+      if (rows[0]) {
+        setRestaurantId(String(rows[0].id));
+        setAudience(rows[0].target_audience || "Local diners");
+      }
+    });
+  }, []);
+
+  async function runWorkflow(event: React.FormEvent) {
+    event.preventDefault();
+    setRunning(true);
+    setError("");
+    setResult(null);
+    try {
+      const response = await apiFetch(`${API}/agents/workflow/async`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          restaurant_id: Number(restaurantId),
+          inputs: {
+            objective, target_audience: audience, budget: Number(budget), brief: objective, platform: "instagram",
+            language: restaurants.find((restaurant) => restaurant.id === Number(restaurantId))?.preferred_language || "English",
+            start_date: new Date().toISOString().slice(0, 10),
+            end_date: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
+          },
+        }),
+      });
+      if (!response.ok) throw await readApiError(response, "Could not start the agent workflow.");
+      const started = await readApiJson<{ workflow_id: string }>(response, "Could not start the agent workflow.");
+      for (;;) {
+        await new Promise((resolve) => window.setTimeout(resolve, 5000));
+        const poll = await apiFetch(`${API}/agents/workflow/${encodeURIComponent(started.workflow_id)}`);
+        if (!poll.ok) throw await readApiError(poll, "Could not retrieve the agent workflow status.");
+        const data = await readApiJson<Record<string, unknown>>(poll, "Could not retrieve the agent workflow status.");
+        setResult(data);
+        if (data.status !== "running") break;
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Workflow failed");
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  const executions = Array.isArray(result?.executions) ? result.executions as AgentExecutionResult[] : [];
+  return <>
+    <div className="welcome-row"><div><div className="eyebrow">WORKSPACE <span className="eyebrow-dot" /> YOUR AI TEAM</div><h1>Eight specialist agents</h1><p className="page-subtitle">Run any connected agent workflow for your restaurant. Each result is validated and saved to your account.</p></div><span className="illustrative-badge"><Sparkles size={13} /> {status ? `${status.provider} · ${status.mode}` : "Checking provider"}</span></div>
+    {statusError && <div className="campaign-error">{statusError}</div>}
+    <form className="panel campaign-form-grid" onSubmit={runWorkflow}>
+      <Field label="Restaurant" required><select value={restaurantId} onChange={(event) => setRestaurantId(event.target.value)} required><option value="">Choose a restaurant</option>{restaurants.map((restaurant) => <option key={restaurant.id} value={restaurant.id}>{restaurant.name}</option>)}</select></Field>
+      <Field label="Campaign objective"><input value={objective} onChange={(event) => setObjective(event.target.value)} required /></Field>
+      <Field label="Target audience"><input value={audience} onChange={(event) => setAudience(event.target.value)} required /></Field>
+      <Field label="Budget"><input type="number" min="0" value={budget} onChange={(event) => setBudget(event.target.value)} /></Field>
+      <button className="button-primary" disabled={running || !restaurantId}><Sparkles size={15} />{running ? "Running agents…" : "Run coordinated workflow"}</button>
+    </form>
+    {error && <div className="campaign-error" role="alert">{error}</div>}
+    <div className="agents-grid">{agentList.map((agent, index) => <div className="panel agent-card" key={agent.name}><div className="agent-card-top"><div className={`agent-avatar large ${agent.color}`}>{agent.initials}</div><span className="agent-number">0{index + 1}</span></div><h3>{agent.name}</h3><p>{agent.role}</p><div className="agent-card-foot"><span><i /> {agent.state}</span><span>AI execution</span></div></div>)}</div>
+    {result && <section className="panel agent-workflow-results">
+      <div className="agent-workflow-heading"><div><span className="panel-kicker">COORDINATED WORKFLOW</span><h2>Workflow results</h2></div><span className={`agent-execution-status status-${String(result.status).replaceAll("_", "-")}`}>{String(result.status).replaceAll("_", " ")}</span></div>
+      <div className="agent-run-results">{executions.map((execution) => <article className="agent-execution-card" key={execution.id}>
+        <div className="agent-execution-heading"><div><h3>{execution.agent}</h3><div className="agent-execution-meta"><span>{execution.provider} · {execution.mode}</span>{execution.created_at && <time dateTime={execution.created_at}>{new Date(execution.created_at).toLocaleString()}</time>}</div></div><span className={`agent-execution-status status-${execution.status.replaceAll("_", "-")}`}>{execution.status.replaceAll("_", " ")}</span></div>
+        {execution.error && <div className="campaign-error agent-execution-error" role="alert">{execution.error}</div>}
+        <AgentOutputView execution={execution} />
+        <details className="agent-technical-details"><summary>Technical details</summary><pre>{JSON.stringify({ id: execution.id, workflow_id: execution.workflow_id, restaurant_id: execution.restaurant_id, status: execution.status, provider: execution.provider, mode: execution.mode, inputs: execution.inputs, output: execution.output, error: execution.error, created_at: execution.created_at }, null, 2)}</pre></details>
+      </article>)}</div>
+      <a className="button-secondary" href={`${API}/agents/executions?restaurant_id=${restaurantId}`} target="_blank" rel="noreferrer">View saved execution history</a>
+    </section>}
+    <div className="bottom-note"><Sparkles size={14} /><span>Simulation mode does not generate images or claim live results. Gemini image generation runs only when AI_PROVIDER=gemini and GEMINI_API_KEY is configured.</span></div>
+  </>;
 }
 
 function fieldLabel(value: string) {
@@ -971,11 +1208,21 @@ function ReportsPage() {
   </>;
 }
 
-function SettingsPage({ email, onLogout }: { email: string; onLogout: () => void }) {
+function SettingsPage({ email, fullName, role, onLogout }: { email: string; fullName: string; role: string; onLogout: () => void }) {
   const { status, statusError } = useProviderStatus();
   const [saving, setSaving] = useState(false);
+  const [name, setName] = useState(fullName);
   const [message, setMessage] = useState("");
   const [problem, setProblem] = useState("");
+  async function saveProfile(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setSaving(true); setMessage(""); setProblem("");
+    try {
+      const response = await apiFetch(`${API}/auth/profile`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ full_name: name }) });
+      if (!response.ok) throw await readApiError(response, "Could not update your profile.");
+      setMessage("Profile updated.");
+    } catch (reason) { setProblem(reason instanceof Error ? reason.message : "Could not update your profile."); }
+    finally { setSaving(false); }
+  }
   async function changePassword(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault(); setSaving(true); setMessage(""); setProblem("");
     const formElement = event.currentTarget;
@@ -991,7 +1238,7 @@ function SettingsPage({ email, onLogout }: { email: string; onLogout: () => void
     } catch (reason) { setProblem(reason instanceof Error ? reason.message : "Could not change the password."); }
     finally { setSaving(false); }
   }
-  return <><div className="welcome-row"><div><div className="eyebrow">ACCOUNT <span className="eyebrow-dot" /> SECURITY</div><h1>Settings</h1><p className="page-subtitle">Manage your account access and review server-managed AI configuration.</p></div></div><div className="campaign-panel-card"><span className="campaign-overline">SIGNED-IN ACCOUNT</span><h3>{email}</h3><p>Your restaurant, campaign, approval, and export records are scoped to this account.</p><button className="button-secondary" onClick={onLogout}>Sign out</button></div><form className="campaign-panel-card" onSubmit={changePassword}><span className="campaign-overline">PASSWORD</span><h3>Change your password</h3><label className="field"><span>Current password</span><input name="current_password" type="password" autoComplete="current-password" required /></label><label className="field"><span>New password (12 characters minimum)</span><input name="new_password" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required /></label><label className="field"><span>Confirm new password</span><input name="confirm_password" type="password" autoComplete="new-password" minLength={12} required /></label>{message && <p role="status">{message}</p>}{problem && <div className="campaign-error" role="alert">{problem}</div>}<button className="button-primary" disabled={saving}>{saving ? "Updating…" : "Update password"}</button></form><div className="campaign-panel-card"><span className="campaign-overline">AI PROVIDER</span>{statusError && <p role="alert">{statusError}</p>}{status ? <><h3>{status.provider} · {status.mode}</h3><p>Model: {status.model || "not specified"}. Credentials are managed by the backend and are never shown here.</p>{status.configured ? <p role="status">{status.credential_required ? "API key is configured." : "Mock provider is ready; it does not make network calls or represent live AI generation."}</p> : <div className="campaign-error" role="alert">{status.provider} is selected but its API key is missing. Set {status.provider === "gemini" ? "GEMINI_API_KEY" : "OPENAI_API_KEY"} in backend/.env and restart the API.</div>}</> : !statusError && <p>Checking backend provider configuration…</p>}</div><div className="campaign-panel-card"><span className="campaign-overline">WORKSPACE LIMITS</span><p>Team invitations, billing, and workspace-level roles are not implemented yet. This account currently owns an individual workspace.</p></div></>;
+  return <><div className="welcome-row"><div><div className="eyebrow">ACCOUNT <span className="eyebrow-dot" /> SECURITY</div><h1>Settings</h1><p className="page-subtitle">Manage your profile, account access, and server-managed AI configuration.</p></div></div><div className="campaign-panel-card"><span className="campaign-overline">SIGNED-IN ACCOUNT</span><h3>{email}</h3><p>Current role: {role.replaceAll("_", " ").toLowerCase()}</p><button className="button-secondary" onClick={onLogout}>Sign out</button></div><form className="campaign-panel-card" onSubmit={saveProfile}><span className="campaign-overline">PROFILE</span><h3>Personal information</h3><label className="field"><span>Full name</span><input value={name} onChange={(event) => setName(event.target.value)} maxLength={160} required /></label><button className="button-primary" disabled={saving}>{saving ? "Saving…" : "Save profile"}</button></form><form className="campaign-panel-card" onSubmit={changePassword}><span className="campaign-overline">PASSWORD</span><h3>Change your password</h3><label className="field"><span>Current password</span><input name="current_password" type="password" autoComplete="current-password" required /></label><label className="field"><span>New password (12 characters minimum)</span><input name="new_password" type="password" autoComplete="new-password" minLength={12} maxLength={1024} required /></label><label className="field"><span>Confirm new password</span><input name="confirm_password" type="password" autoComplete="new-password" minLength={12} required /></label>{message && <p role="status">{message}</p>}{problem && <div className="campaign-error" role="alert">{problem}</div>}<button className="button-primary" disabled={saving}>{saving ? "Updating…" : "Update password"}</button></form><div className="campaign-panel-card"><span className="campaign-overline">AI PROVIDER</span>{statusError && <p role="alert">{statusError}</p>}{status ? <><h3>{status.provider} · {status.mode}</h3><p>Model: {status.model || "not specified"}. Credentials are managed by the backend and are never shown here.</p>{status.configured ? <p role="status">{status.credential_required ? "API key is configured." : "Mock provider is ready; it does not make network calls or represent live AI generation."}</p> : <div className="campaign-error" role="alert">{status.provider} is selected but its API key is missing. Set {status.provider === "gemini" ? "GEMINI_API_KEY" : "OPENAI_API_KEY"} in backend/.env and restart the API.</div>}</> : !statusError && <p>Checking backend provider configuration…</p>}</div></>;
 }
 
 
