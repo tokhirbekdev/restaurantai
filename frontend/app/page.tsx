@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { API, apiFetch, readApiError, readApiJson } from "@/lib/api";
 import { AgentManagementPage, EmployeeManagementPage, WorkforceTasksPage } from "./WorkforcePages";
@@ -705,26 +705,47 @@ function campaignStatusLabel(status: string) {
 }
 
 function AgentProgress({ campaign, entries, outputs }: { campaign: CampaignData; entries: CampaignWorkflowEntry[]; outputs: Record<string, unknown> }) {
+  const idPrefix = useId().replace(/:/g, "");
+  const [expandedDeliverables, setExpandedDeliverables] = useState<Set<string>>(() => new Set());
   const progress = agentList.map((agent) => ({ ...agent, status: campaignAgentStatus(campaign, entries, agent.name) }));
   const completed = progress.filter((agent) => agent.status === 'completed').length;
   const running = progress.some((agent) => agent.status === 'running');
   const percentage = campaign.status === 'completed' || campaign.status === 'needs_revision'
     ? 100
     : Math.round(((completed + (running ? 0.5 : 0)) / progress.length) * 100);
+  const toggleDeliverable = (agentName: string) => {
+    setExpandedDeliverables((current) => {
+      const next = new Set(current);
+      if (next.has(agentName)) next.delete(agentName);
+      else next.add(agentName);
+      return next;
+    });
+  };
+  const openDeliverables = progress.filter((agent) => expandedDeliverables.has(agent.name) && outputs[agent.name] !== undefined);
   return <section className="campaign-agent-section" aria-label="AI team progress">
     <div className="campaign-section-heading"><div><span className="campaign-overline">AI TEAM</span><h3>Campaign team</h3><p>Eight roles working through this campaign.</p></div><span className="campaign-agent-count">{completed} of 8 complete</span></div>
     <div className="campaign-progress-track" role="progressbar" aria-label="Campaign agent progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentage}><span style={{ width: `${percentage}%` }} /></div>
     <div className="campaign-agent-grid">{progress.map((agent, index) => {
       const output = outputs[agent.name];
+      const deliverableId = `${idPrefix}-campaign-deliverable-${index}`;
+      const isExpanded = expandedDeliverables.has(agent.name);
       const entry = [...entries].reverse().find((step) => step.agent === agent.name && (step.status === 'failed' || step.status === 'running' || step.status === 'retrying'));
       return <article className={`campaign-agent-card state-${agent.status}`} key={agent.name}>
         <div className="campaign-agent-top"><div className={`agent-avatar ${agent.color}`}>{agent.initials}</div><span className="campaign-agent-index">{String(index + 1).padStart(2, '0')}</span></div>
         <h4>{agent.name}</h4><p className="campaign-agent-role">{agent.role}</p>
         <span className={`campaign-agent-state state-${agent.status}`}><i aria-hidden="true" />{agent.status === 'waiting' ? 'Waiting' : agent.status === 'running' ? 'Working' : agent.status === 'completed' ? 'Complete' : 'Failed'}</span>
         {entry?.error !== undefined && <p className="campaign-agent-error">{String(entry.error)}</p>}
-        {output !== undefined && <details className="campaign-deliverable"><summary>View deliverable</summary><div className="campaign-deliverable-content"><StructuredValue value={output} /></div></details>}
+        {output !== undefined && <button type="button" className="campaign-deliverable-toggle" aria-expanded={isExpanded} aria-controls={isExpanded ? deliverableId : undefined} onClick={() => toggleDeliverable(agent.name)}><span>{isExpanded ? 'Hide deliverable' : 'View deliverable'}</span><ChevronRight size={15} aria-hidden="true" /></button>}
       </article>;
     })}</div>
+    {openDeliverables.length > 0 && <div className="campaign-deliverable-panels">{openDeliverables.map((agent) => {
+      const index = progress.findIndex((item) => item.name === agent.name);
+      const deliverableId = `${idPrefix}-campaign-deliverable-${index}`;
+      return <section className="campaign-deliverable-panel" id={deliverableId} aria-labelledby={`${deliverableId}-title`} key={agent.name}>
+        <header className="campaign-deliverable-panel-header"><div><span className="campaign-overline">CAMPAIGN DELIVERABLE</span><h4 id={`${deliverableId}-title`}>{agent.name}</h4><p>{agent.role}</p></div><button type="button" className="campaign-deliverable-close" onClick={() => toggleDeliverable(agent.name)} aria-label={`Hide ${agent.name} deliverable`}><X size={15} aria-hidden="true" /><span>Hide</span></button></header>
+        <div className="campaign-deliverable-panel-content"><StructuredValue value={outputs[agent.name]} /></div>
+      </section>;
+    })}</div>}
   </section>;
 }
 

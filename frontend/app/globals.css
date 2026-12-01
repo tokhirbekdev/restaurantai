@@ -289,11 +289,43 @@ body{background:var(--bg);color:#29263d;font-size:14px;line-height:1.55}
 .agent-workflow-results{margin-top:17px}.agent-workflow-heading,.agent-execution-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.agent-workflow-heading{margin-bottom:12px}.agent-workflow-heading h2{margin:4px 0 0;color:#303246;font-size:18px}.agent-execution-card{min-width:0;padding:15px;border:1px solid #e8e9f0;border-radius:9px;background:#fff}.agent-execution-heading{align-items:flex-start}.agent-execution-heading h3{margin:0;color:#303246;font-size:14px}.agent-execution-meta{display:flex;gap:10px;flex-wrap:wrap;margin-top:5px;color:#8a8d9b;font-size:10px}.agent-execution-status{display:inline-flex;align-items:center;flex:none;padding:5px 9px;border-radius:14px;background:#f0f1f5;color:#666a7b;font-size:10px;font-weight:700;text-transform:capitalize}.agent-execution-status.status-completed{background:#edf8f2;color:#3f8467}.agent-execution-status.status-failed,.agent-execution-status.status-partial-failure{background:#fff0ef;color:#b14e4e}.agent-execution-status.status-running{background:#f1efff;color:#655ab6}.agent-execution-error{margin:12px 0 0}.agent-output-layout{display:grid;gap:12px;margin-top:13px;min-width:0}.agent-output-grid{grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}.agent-output-field{min-width:0;padding:11px 12px;border:1px solid #eff0f4;border-radius:8px;background:#fff}.agent-output-field h4{margin:0 0 7px;color:#767a8c;font-size:10px;font-weight:700;letter-spacing:.45px;text-transform:uppercase}.agent-output-value{color:#4c5062;font-size:12px;line-height:1.55;overflow-wrap:anywhere}.agent-output-field .structured-list{margin:0;padding-left:18px}.agent-output-field .structured-list li+li{margin-top:5px}.agent-output-lead{grid-column:1/-1;background:#faf9ff;border-color:#eae7fb}.agent-output-lead .agent-output-value{color:#38364f;font-size:13px}.agent-output-status-field .agent-output-value{font-weight:650}.agent-output-content .agent-output-lead .agent-output-value{font-size:15px;line-height:1.65;white-space:pre-wrap}.agent-output-image{width:min(100%,560px);max-height:520px;object-fit:contain;border:1px solid #ececf2;border-radius:8px;background:#f7f7fa}.agent-image-state{padding:12px 14px;border:1px solid #e8e5f5;border-radius:8px;background:#faf9ff;color:#66617f;font-size:12px;line-height:1.5}.agent-output-note,.agent-output-empty{margin:0;color:#777b8c;font-size:11px;line-height:1.5;overflow-wrap:anywhere}.agent-technical-details{margin-top:13px;border-top:1px solid #eff0f4;padding-top:10px}.agent-technical-details summary{cursor:pointer;color:#777b8c;font-size:11px;font-weight:650}.agent-technical-details pre{max-height:320px;overflow:auto;margin:9px 0 0;padding:11px;border-radius:7px;background:#f7f7fb;color:#515568;font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:600px){.agent-workflow-heading,.agent-execution-heading{align-items:flex-start}.agent-execution-heading{flex-direction:column}.agent-output-grid{grid-template-columns:1fr}.agent-output-lead{grid-column:auto}.agent-execution-card{padding:12px}}
 
-/* Keep campaign deliverables readable at every card width. */
-.campaign-agent-section .campaign-agent-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));align-items:stretch}
-.campaign-agent-section .campaign-agent-card{width:100%;min-width:0;overflow-wrap:normal;word-break:normal}
+/* Campaign team cards stay compact; expanded output lives below the grid. */
+.campaign-agent-section{min-width:0}
+.campaign-agent-section .campaign-section-heading{align-items:center;margin-bottom:12px}
+.campaign-agent-section .campaign-agent-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));align-items:start;gap:12px}
+.campaign-agent-section .campaign-agent-card{width:100%;min-width:0;min-height:166px;align-self:start;align-items:stretch;padding:14px;border-color:#e8e5f0;border-radius:12px;overflow-wrap:normal;word-break:normal}
 .campaign-agent-section .campaign-agent-card h4,.campaign-agent-section .campaign-agent-role{max-width:100%;overflow-wrap:normal;word-break:normal}
+.campaign-agent-section .campaign-agent-state{align-self:flex-start}
 .campaign-agent-section .campaign-agent-error{overflow-wrap:normal;word-break:normal}
-.campaign-agent-section .campaign-deliverable,.campaign-agent-section .campaign-deliverable-content{width:100%;min-width:0;max-width:100%;overflow-wrap:normal;word-break:normal}
-.campaign-agent-section .campaign-deliverable-content .structured-fields>div{grid-template-columns:minmax(0,1fr);gap:4px}
-.campaign-agent-section .campaign-deliverable-content .structured-fields dt,.campaign-agent-section .campaign-deliverable-content .structured-fields dd{min-width:0;overflow-wrap:normal;word-break:normal}
+.campaign-deliverable-toggle{display:flex;width:100%;min-width:0;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding:10px 0 0;border:0;border-top:1px solid #eeecf3;background:transparent;color:#6257ad;font:inherit;font-size:12px;font-weight:650;text-align:left;cursor:pointer}
+.campaign-deliverable-toggle svg{flex:none;transition:transform .18s ease}
+.campaign-deliverable-toggle[aria-expanded="true"] svg{transform:rotate(90deg)}
+.campaign-deliverable-toggle:hover{color:#493c9b}
+.campaign-deliverable-panels{display:grid;gap:12px;margin-top:14px}
+.campaign-deliverable-panel{min-width:0;padding:19px 21px;border:1px solid #e8e5f0;border-radius:13px;background:#fff;box-shadow:0 3px 12px #24243a05}
+.campaign-deliverable-panel-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding-bottom:13px;border-bottom:1px solid #efedf4}
+.campaign-deliverable-panel-header h4{margin:5px 0 2px;color:#303246;font-size:16px;line-height:1.35}
+.campaign-deliverable-panel-header p{margin:0;color:#7a7d8d;font-size:12px;line-height:1.5}
+.campaign-deliverable-close{display:inline-flex;flex:none;align-items:center;gap:6px;padding:7px 10px;border:1px solid #e8e5f0;border-radius:8px;background:#fff;color:#625d73;font:inherit;font-size:12px;font-weight:600;cursor:pointer}
+.campaign-deliverable-close:hover{border-color:#d8d1ef;background:#faf9ff;color:#5145a1}
+.campaign-deliverable-panel-content{min-width:0;padding-top:13px;color:#55596c;font-size:13px;line-height:1.6;overflow-wrap:normal;word-break:normal}
+.campaign-deliverable-panel .structured-fields{gap:12px;margin-top:0}
+.campaign-deliverable-panel .structured-fields>div{grid-template-columns:minmax(140px,190px) minmax(0,1fr);gap:14px}
+.campaign-deliverable-panel .structured-fields dt{color:#626579;font-weight:650}
+.campaign-deliverable-panel .structured-fields dd{min-width:0;overflow-wrap:normal;word-break:normal}
+.campaign-detail-aside{align-content:start;gap:14px}
+.campaign-detail-aside .campaign-panel-card{padding:18px}
+@media(max-width:600px){.campaign-agent-section .campaign-section-heading{align-items:flex-start}.campaign-agent-section .campaign-agent-grid{gap:10px}.campaign-agent-section .campaign-agent-card{min-height:154px;padding:13px}.campaign-deliverable-panel{padding:15px}.campaign-deliverable-panel-header{gap:10px}.campaign-deliverable-close{padding:7px}.campaign-deliverable-panel .structured-fields>div{grid-template-columns:minmax(0,1fr);gap:4px}.campaign-detail-aside .campaign-panel-card{padding:15px}}
+
+/* Keep the eight roles readable in the main column without tying card height to siblings. */
+.campaign-agent-section .campaign-agent-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));align-items:start;gap:13px}
+.campaign-agent-section .campaign-agent-card{height:auto;min-height:156px;align-self:start;padding:15px;border-color:#e8e5f0;background:linear-gradient(180deg,#fff,#fdfcff);box-shadow:0 2px 8px #24243a05;transition:border-color .18s ease,box-shadow .18s ease}
+.campaign-agent-section .campaign-agent-card:hover{border-color:#d8d1ef;box-shadow:0 5px 15px #30235d0c}
+.campaign-agent-section .campaign-agent-card h4{margin-top:10px;font-size:14px;letter-spacing:-.15px}
+.campaign-agent-section .campaign-agent-role{min-height:0;margin-bottom:9px;color:#77758a;font-size:12px;line-height:1.45}
+.campaign-agent-section .campaign-agent-state{margin-top:0;padding:5px 8px;font-size:11px}
+.campaign-agent-section .campaign-agent-card .campaign-deliverable-toggle{margin-top:10px}
+.campaign-deliverable-panel{box-shadow:0 5px 18px #30235d0a}
+.campaign-deliverable-panel-content .structured-fields{max-width:100%}
+.campaign-detail-aside{gap:13px}
+@media(max-width:600px){.campaign-agent-section .campaign-agent-grid{gap:10px}.campaign-agent-section .campaign-agent-card{min-height:148px;padding:12px}.campaign-agent-section .campaign-agent-role{font-size:11px}.campaign-agent-section .campaign-agent-card .campaign-deliverable-toggle{font-size:11px}.campaign-detail-aside{gap:11px}}
