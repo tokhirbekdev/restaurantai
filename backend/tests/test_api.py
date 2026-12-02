@@ -1396,6 +1396,20 @@ def test_auth_csrf_origin_guard_and_credentialed_cors():
     assert "authorization" in preflight.headers["access-control-allow-headers"].lower()
 
 
+def test_workforce_task_patch_preflight_is_allowed_without_authentication():
+    preflight = TestClient(app).options("/api/v1/workforce/tasks/2", headers={
+        "Origin": "http://localhost:3000",
+        "Access-Control-Request-Method": "PATCH",
+        "Access-Control-Request-Headers": "content-type",
+    })
+
+    assert preflight.status_code == 200, preflight.text
+    assert preflight.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert preflight.headers["access-control-allow-credentials"] == "true"
+    assert "PATCH" in preflight.headers["access-control-allow-methods"]
+    assert "content-type" in preflight.headers["access-control-allow-headers"].lower()
+
+
 def test_development_origin_allowlist_is_exact_and_production_stays_explicit(monkeypatch):
     monkeypatch.setenv("FRONTEND_ORIGIN", "https://demo.example")
     monkeypatch.setenv("APP_ENV", "development")

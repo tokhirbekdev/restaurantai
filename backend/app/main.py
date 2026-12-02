@@ -78,7 +78,7 @@ async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResp
     )
 cookie_settings()  # Fail startup if production cookie security settings are unsafe.
 jwt_secret()  # Require an explicitly configured signing key in production.
-app.add_middleware(CORSMiddleware, allow_origins=sorted(allowed_origins()), allow_credentials=True, allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["Authorization", "Content-Type", "X-Campaign-Run-Id"])
+app.add_middleware(CORSMiddleware, allow_origins=sorted(allowed_origins()), allow_credentials=True, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allow_headers=["Authorization", "Content-Type", "X-Campaign-Run-Id"])
 app.middleware("http")(csrf_origin_guard)
 app.include_router(restaurants.router, prefix="/api/v1", dependencies=[Depends(get_current_user)])
 app.include_router(auth.router, prefix="/api/v1")
