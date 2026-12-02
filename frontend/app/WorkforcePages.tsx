@@ -296,13 +296,19 @@ export function WorkforceTasksPage({ restaurants }: { restaurants: WorkforceRest
 
   const load = useCallback(async () => {
     if (!restaurantId) return;
-    setLoading(true); setError("");
+    setLoading(true); setError(""); setContext(null); setBranches([]); setEmployees([]); setAgents([]); setTasks([]); setActivity([]);
     try {
       const params = `?restaurant_id=${restaurantId}`;
-      const [nextContext, nextBranches, nextEmployees, nextAgents, nextTasks, nextActivity] = await Promise.all([
-        getJson<Context>(`/workforce/context${params}`), getJson<Branch[]>(`/workforce/branches${params}`),
-        getJson<Employee[]>(`/workforce/employees${params}`), getJson<Agent[]>(`/workforce/agents${params}`),
-        getJson<Task[]>(`/workforce/tasks${params}`), getJson<ActivityItem[]>(`/workforce/activity${params}&limit=30`),
+      const nextContext = await getJson<Context>(`/workforce/context${params}`);
+      const hasPermission = (permission: string) => nextContext.permissions.includes(permission);
+      const [nextBranches, nextEmployees, nextAgents, nextTasks, nextActivity] = await Promise.all([
+        hasPermission("branches.view") ? getJson<Branch[]>(`/workforce/branches${params}`) : Promise.resolve([] as Branch[]),
+        hasPermission("employees.view") ? getJson<Employee[]>(`/workforce/employees${params}`) : Promise.resolve([] as Employee[]),
+        hasPermission("agents.view") ? getJson<Agent[]>(`/workforce/agents${params}`) : Promise.resolve([] as Agent[]),
+        hasPermission("tasks.view") ? getJson<Task[]>(`/workforce/tasks${params}`) : Promise.resolve([] as Task[]),
+        hasPermission("activity.view")
+          ? getJson<ActivityItem[]>(`/workforce/activity${params}&limit=30`)
+          : Promise.resolve([] as ActivityItem[]),
       ]);
       setContext(nextContext); setBranches(nextBranches); setEmployees(nextEmployees); setAgents(nextAgents); setTasks(nextTasks); setActivity(nextActivity);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not load tasks."); }
@@ -389,7 +395,7 @@ export function WorkforceTasksPage({ restaurants }: { restaurants: WorkforceRest
           </details>
         </article>)}</div> : <div className="workforce-empty"><ClipboardList size={23} /><b>No tasks yet</b><span>Create a task to coordinate employee and AI work.</span></div>}
       </section>
-      <aside className="panel workforce-card workforce-activity"><div className="panel-head compact"><div><div className="panel-kicker">AUDIT TRAIL</div><h2>Recent activity</h2></div><Activity size={19} /></div>
+      <aside hidden={!can("activity.view")} className="panel workforce-card workforce-activity"><div className="panel-head compact"><div><div className="panel-kicker">AUDIT TRAIL</div><h2>Recent activity</h2></div><Activity size={19} /></div>
         {activity.length ? activity.map((item) => <div className="workforce-activity-row" key={item.id}><i /><div><b>{item.action.replaceAll("_", " ")}</b><span>{item.entity_type} #{item.entity_id}</span><small>{new Date(item.created_at).toLocaleString()}</small></div></div>) : <p className="profile-muted">No workforce activity has been recorded.</p>}
       </aside>
     </div>

@@ -2421,6 +2421,8 @@ def _invite_and_activate_employee(restaurant_id, email, full_name, *, role="empl
 
 
 def test_employee_invitation_creates_shared_login_and_scopes_assigned_tasks():
+    from fastapi.testclient import TestClient
+
     restaurant = client.post("/api/v1/restaurants", json={"name": "Employee Login Kitchen"}).json()
     other_restaurant = client.post("/api/v1/restaurants", json={"name": "Unrelated Kitchen"}).json()
     invited = client.post("/api/v1/workforce/employees", params={"restaurant_id": restaurant["id"]}, json={
@@ -2445,8 +2447,18 @@ def test_employee_invitation_creates_shared_login_and_scopes_assigned_tasks():
         "email": "employee-login@example.com", "password": "employee-login-password-123",
     }).status_code == 200
     _login_workforce_owner()
+    other_employee_id, _ = _invite_and_activate_employee(restaurant["id"], "second-employee@example.com", "Second Employee")
+    _invite_and_activate_employee(
+        restaurant["id"], "department-manager@example.com", "Department Manager", role="department_manager",
+    )
+    owner_context = client.get(f"/api/v1/workforce/context?restaurant_id={restaurant['id']}").json()
+    assert owner_context["role"] == "business_owner"
+    assert {"tasks.create", "tasks.assign", "tasks.view"}.issubset(owner_context["permissions"])
     assigned = client.post("/api/v1/workforce/tasks", json={
         "restaurant_id": restaurant["id"], "employee_id": employee_id, "title": "Assigned task",
+    }).json()
+    other_employee_task = client.post("/api/v1/workforce/tasks", json={
+        "restaurant_id": restaurant["id"], "employee_id": other_employee_id, "title": "Another employee task",
     }).json()
     unassigned = client.post("/api/v1/workforce/tasks", json={
         "restaurant_id": restaurant["id"], "title": "Other employee task",
@@ -2454,17 +2466,86 @@ def test_employee_invitation_creates_shared_login_and_scopes_assigned_tasks():
     foreign = client.post("/api/v1/workforce/tasks", json={
         "restaurant_id": other_restaurant["id"], "title": "Foreign restaurant task",
     }).json()
+
+    manager_client = TestClient(app, headers={"Origin": "http://localhost:3000"})
+    manager_login = manager_client.post("/api/v1/auth/login", json={
+        "email": "department-manager@example.com", "password": "employee-test-password-123",
+    })
+    assert manager_login.status_code == 200, manager_login.text
+    manager_context = manager_client.get(f"/api/v1/workforce/context?restaurant_id={restaurant['id']}").json()
+    assert manager_context["role"] == "department_manager"
+    assert {"tasks.create", "tasks.assign", "tasks.view", "tasks.update"}.issubset(manager_context["permissions"])
+    manager_assigned = manager_client.post("/api/v1/workforce/tasks", json={
+        "restaurant_id": restaurant["id"], "employee_id": employee_id, "title": "Manager-assigned task",
+    })
+    assert manager_assigned.status_code == 201, manager_assigned.text
+
     client.post("/api/v1/auth/logout")
-    client.post("/api/v1/auth/login", json={
+    employee_login = client.post("/api/v1/auth/login", json={
         "email": "employee-login@example.com", "password": "employee-login-password-123",
     })
+    assert employee_login.status_code == 200, employee_login.text
+    employee_context = client.get(f"/api/v1/workforce/context?restaurant_id={restaurant['id']}").json()
+    assert employee_context["role"] == "employee"
+    assert {"tasks.view", "tasks.update"}.issubset(employee_context["permissions"])
+    assert not {"tasks.create", "tasks.assign", "employees.view", "agents.view"} & set(employee_context["permissions"])
+    assert client.get(f"/api/v1/workforce/employees?restaurant_id={restaurant['id']}").status_code == 403
+    assert client.get(f"/api/v1/workforce/agents?restaurant_id={restaurant['id']}").status_code == 403
     visible = client.get(f"/api/v1/workforce/tasks?restaurant_id={restaurant['id']}")
     assert visible.status_code == 200
-    assert [row["id"] for row in visible.json()] == [assigned["id"]]
+    visible_ids = {row["id"] for row in visible.json()}
+    assert visible_ids == {assigned["id"], manager_assigned.json()["id"]}
+    assert client.get(f"/api/v1/workforce/tasks/{assigned['id']}").status_code == 200
+    status_update = client.patch(f"/api/v1/workforce/tasks/{assigned['id']}", json={"status": "in_progress"})
+    assert status_update.status_code == 200, status_update.text
+    assert status_update.json()["status"] == "in_progress"
+    assert client.get(f"/api/v1/workforce/tasks/{other_employee_task['id']}").status_code == 404
+    assert client.patch(f"/api/v1/workforce/tasks/{other_employee_task['id']}", json={"status": "in_progress"}).status_code == 404
+    assert client.patch(f"/api/v1/workforce/tasks/{unassigned['id']}", json={"status": "in_progress"}).status_code == 404
+    assert client.patch(f"/api/v1/workforce/tasks/{foreign['id']}", json={"status": "in_progress"}).status_code == 404
     assert client.get(f"/api/v1/workforce/tasks?restaurant_id={other_restaurant['id']}").status_code == 404
-    assert client.get(f"/api/v1/workforce/tasks/{unassigned['id']}").status_code == 404
     assert client.get(f"/api/v1/workforce/tasks/{foreign['id']}").status_code == 404
     assert client.get(f"/api/v1/workforce/context?restaurant_id={other_restaurant['id']}").status_code == 404
+
+
+def test_workforce_activity_requires_permission_and_loads_for_department_manager():
+    from fastapi.testclient import TestClient
+
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Activity Permission Kitchen"}).json()
+    _invite_and_activate_employee(restaurant["id"], "activity-employee@example.com", "Activity Employee")
+    _invite_and_activate_employee(
+        restaurant["id"], "activity-manager@example.com", "Activity Manager", role="department_manager",
+    )
+    activity_path = f"/api/v1/workforce/activity?restaurant_id={restaurant['id']}&limit=30"
+
+    owner_activity = client.get(activity_path)
+    assert owner_activity.status_code == 200, owner_activity.text
+
+    manager_client = TestClient(app, headers={"Origin": "http://localhost:3000"})
+    manager_login = manager_client.post("/api/v1/auth/login", json={
+        "email": "activity-manager@example.com", "password": "employee-test-password-123",
+    })
+    assert manager_login.status_code == 200, manager_login.text
+    manager_context = manager_client.get(
+        f"/api/v1/workforce/context?restaurant_id={restaurant['id']}"
+    ).json()
+    assert manager_context["role"] == "department_manager"
+    assert "activity.view" in manager_context["permissions"]
+    assert manager_client.get(activity_path).status_code == 200
+
+    employee_client = TestClient(app, headers={"Origin": "http://localhost:3000"})
+    employee_login = employee_client.post("/api/v1/auth/login", json={
+        "email": "activity-employee@example.com", "password": "employee-test-password-123",
+    })
+    assert employee_login.status_code == 200, employee_login.text
+    employee_context = employee_client.get(
+        f"/api/v1/workforce/context?restaurant_id={restaurant['id']}"
+    ).json()
+    assert employee_context["role"] == "employee"
+    assert "activity.view" not in employee_context["permissions"]
+    denied = employee_client.get(activity_path)
+    assert denied.status_code == 403
+    assert denied.json()["detail"] == "You do not have permission to perform this action"
 
 
 def test_employee_invitation_reuses_existing_user_account():
