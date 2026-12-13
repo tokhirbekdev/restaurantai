@@ -85,14 +85,24 @@ class SocialConnection(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
     user_token: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    user_token_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     page_id: Mapped[str] = mapped_column(String(100), default="", nullable=False)
     page_name: Mapped[str] = mapped_column(String(200), default="", nullable=False)
     page_token: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    page_token_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     instagram_id: Mapped[str] = mapped_column(String(100), default="", nullable=False)
     instagram_username: Mapped[str] = mapped_column(String(200), default="", nullable=False)
     instagram_token: Mapped[str] = mapped_column(Text, default="", nullable=False)
     instagram_token_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class MetaOAuthState(Base):
+    __tablename__ = "meta_oauth_states"
+    nonce_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    purpose: Mapped[str] = mapped_column(String(32), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    consumed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
 class Campaign(Base):
     __tablename__ = "campaigns"

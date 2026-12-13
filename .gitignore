@@ -2,6 +2,8 @@ node_modules/
 .next/
 .venv/
 **/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
 uv-cache/
 **/.uv-cache/
 tmp-uv-cache/
@@ -30,6 +32,10 @@ __pycache__/
 .coverage*
 coverage/
 dist/
+build/
+*.egg-info/
+.idea/
+.DS_Store
 
 # Local generated files
 /backend/uploads/

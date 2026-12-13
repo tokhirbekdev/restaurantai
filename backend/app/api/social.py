@@ -23,12 +23,12 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, jwt_secret
 from app.database import get_db, SessionLocal
-from app.models.restaurant import GeneratedImage, MenuItem, Restaurant, SocialConnection, SocialPost
+from app.models.restaurant import GeneratedImage, MenuItem, MetaOAuthState, Restaurant, SocialConnection, SocialPost
 from app.models.user import User
 from app.api.workforce import accessible_restaurant_ids, restaurant_scope
 from app.agents.providers import ProviderError, get_provider
@@ -146,8 +146,18 @@ def meta_configured() -> bool:
     return all(os.getenv(key, "").strip() for key in ("META_APP_ID", "META_APP_SECRET", "META_REDIRECT_URL", "META_GRAPH_API_VERSION"))
 
 
-def instagram_unified_configured() -> bool:
-    return all(os.getenv(key, "").strip() for key in ("META_APP_ID", "META_APP_SECRET", "META_INSTAGRAM_UNIFIED_CONFIG_ID", "META_INSTAGRAM_REDIRECT_URL", "META_GRAPH_API_VERSION"))
+def instagram_login_configured() -> bool:
+    return all((instagram_app_id(), instagram_app_secret(), os.getenv("META_INSTAGRAM_REDIRECT_URL", "").strip(), graph_version()))
+
+
+def instagram_app_id() -> str:
+    # Instagram Login can expose a product-specific app ID. Keep META_APP_ID
+    # as a fallback for existing deployments where both products share an ID.
+    return os.getenv("META_INSTAGRAM_APP_ID", "").strip() or os.getenv("META_APP_ID", "").strip()
+
+
+def instagram_app_secret() -> str:
+    return os.getenv("META_INSTAGRAM_APP_SECRET", "").strip() or os.getenv("META_APP_SECRET", "").strip()
 
 
 def graph_version() -> str:
@@ -159,7 +169,9 @@ def graph_url(path: str) -> str:
 
 
 def token_cipher() -> AESGCM:
-    secret = os.getenv("META_TOKEN_ENCRYPTION_KEY", "").strip() or os.getenv("META_APP_SECRET", "").strip()
+    secret = (os.getenv("META_TOKEN_ENCRYPTION_KEY", "").strip()
+              or os.getenv("META_APP_SECRET", "").strip()
+              or instagram_app_secret())
     if not secret:
         raise RuntimeError("Meta token encryption is not configured.")
     return AESGCM(hashlib.sha256(("RestaurantAI Meta token storage:" + secret).encode()).digest())
@@ -201,6 +213,10 @@ def connection_status(connection: SocialConnection | None) -> dict:
     fb = bool(connection and connection.page_id and connection.page_token)
     ig = bool(connection and connection.instagram_id and (connection.instagram_token or connection.page_token))
     ig_token_expiry = connection.instagram_token_expires_at if connection else None
+    fb_token_expiry = (connection.page_token_expires_at or connection.user_token_expires_at) if connection else None
+    if fb_token_expiry and fb_token_expiry.tzinfo is None:
+        fb_token_expiry = fb_token_expiry.replace(tzinfo=timezone.utc)
+    fb_token_expired = bool(fb_token_expiry and fb_token_expiry <= datetime.now(timezone.utc))
     if ig_token_expiry and ig_token_expiry.tzinfo is None:
         ig_token_expiry = ig_token_expiry.replace(tzinfo=timezone.utc)
     token_expired = bool(connection and connection.instagram_token and ig_token_expiry and ig_token_expiry <= datetime.now(timezone.utc))
@@ -212,7 +228,7 @@ def connection_status(connection: SocialConnection | None) -> dict:
         status, message = "choose_page", "Meta is connected. Select a Facebook Page to enable publishing."
     else:
         status, message = "connected", "Connected and ready to publish."
-    ig_message = message if ig else ("No Instagram Professional account is linked to the selected Page." if fb else "Connect an Instagram Professional account with Unified Login.")
+    ig_message = message if ig else ("No Instagram Professional account is linked to the selected Page." if fb else "Connect an Instagram Professional account with Business Login.")
     if connection and connection.instagram_token:
         if ig_token_expiry:
             ig_message += f" Instagram access token expires at {ig_token_expiry.isoformat()}."
@@ -223,13 +239,14 @@ def connection_status(connection: SocialConnection | None) -> dict:
     return {
         "facebook": {"connected": fb, "status": status if fb else ("setup_required" if not ready else "not_connected" if not connection or not connection.user_token else "choose_page"),
                      "account": connection.page_name if fb else None, "id": connection.page_id if fb else None, "message": message},
-        "instagram": {"connected": ig, "status": "connected" if ig else ("setup_required" if not (instagram_unified_configured() or ready) else "not_connected"),
+        "instagram": {"connected": ig, "status": "connected" if ig else ("setup_required" if not (instagram_login_configured() or ready) else "not_connected"),
                       "account": f"@{connection.instagram_username}" if ig and connection.instagram_username else "Linked Instagram account" if ig else None,
                       "id": connection.instagram_id if ig else None,
                       "message": ig_message},
         "instagram_token_expiry_status": "expired" if token_expired else "known" if ig_token_expiry else "unknown" if connection and connection.instagram_token else None,
+        "facebook_token_expiry_status": "expired" if fb_token_expired else "known" if fb_token_expiry else "unknown" if connection and connection.user_token else None,
         "configured": ready,
-        "instagram_configured": instagram_unified_configured(),
+        "instagram_configured": instagram_login_configured(),
         "page_selected": fb,
         "meta_authorized": bool(connection and connection.user_token),
     }
@@ -251,41 +268,114 @@ def meta_request(method: str, path: str, *, params=None, data=None, timeout=25) 
     return payload
 
 
-def signed_state(user_id: int) -> str:
-    body = json.dumps({"user_id": user_id, "expires": int(time.time()) + 600, "nonce": secrets.token_urlsafe(24)}, separators=(",", ":")).encode()
+def instagram_request(method: str, path: str, *, params=None, data=None, host="graph", timeout=25) -> dict:
+    """Call Instagram Login or Instagram Graph endpoints with their own hosts."""
+    if host == "api":
+        url = f"https://api.instagram.com/{path.lstrip('/')}"
+    elif host == "graph":
+        url = f"https://graph.instagram.com/{graph_version()}/{path.lstrip('/')}"
+    else:
+        raise ValueError("Unsupported Instagram API host.")
+    try:
+        response = httpx.request(method, url, params=params, data=data, timeout=timeout)
+        payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise RuntimeError("Could not reach the Instagram API. Check the backend network and try again.") from exc
+    if response.is_error or (isinstance(payload, dict) and ("error" in payload or "error_message" in payload)):
+        error = payload.get("error", {}) if isinstance(payload, dict) else {}
+        message = (error.get("message") if isinstance(error, dict) else None) or (payload.get("error_message") if isinstance(payload, dict) else None) or "Instagram rejected the request."
+        for secret in ((params or {}).get("access_token"), (params or {}).get("client_secret"),
+                       (data or {}).get("access_token"), (data or {}).get("client_secret")):
+            if secret:
+                message = str(message).replace(str(secret), "[redacted]")
+        raise RuntimeError(str(message)[:1000])
+    return payload
+
+
+OAUTH_STATE_TTL_SECONDS = 600
+
+
+def create_oauth_state(db: Session, user_id: int, purpose: str) -> str:
+    if purpose not in {"facebook", "instagram_business"}:
+        raise ValueError("Unsupported Meta OAuth state purpose.")
+    nonce = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=OAUTH_STATE_TTL_SECONDS)
+    db.execute(delete(MetaOAuthState).where(MetaOAuthState.expires_at <= datetime.now(timezone.utc)))
+    db.add(MetaOAuthState(
+        nonce_hash=hashlib.sha256(nonce.encode("ascii")).hexdigest(),
+        user_id=user_id,
+        purpose=purpose,
+        expires_at=expires_at,
+    ))
+    db.commit()
+    body = json.dumps({
+        "user_id": user_id,
+        "purpose": purpose,
+        "expires": int(expires_at.timestamp()),
+        "nonce": nonce,
+    }, separators=(",", ":")).encode()
     encoded = base64.urlsafe_b64encode(body).decode().rstrip("=")
     signature = hmac.new(jwt_secret(), encoded.encode(), hashlib.sha256).digest()
     return encoded + "." + base64.urlsafe_b64encode(signature).decode().rstrip("=")
 
 
-def verify_state(value: str) -> int:
+def verify_state(value: str, db: Session, purpose: str) -> int:
     try:
         encoded, provided = value.split(".", 1)
         expected = base64.urlsafe_b64encode(hmac.new(jwt_secret(), encoded.encode(), hashlib.sha256).digest()).decode().rstrip("=")
         if not hmac.compare_digest(expected, provided):
             raise ValueError
         body = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-        if int(body["expires"]) < time.time():
+        user_id = int(body["user_id"])
+        nonce = str(body["nonce"])
+        expires = int(body["expires"])
+        if body.get("purpose") != purpose or expires <= time.time() or not nonce:
             raise ValueError
-        return int(body["user_id"])
+        now = datetime.now(timezone.utc)
+        nonce_hash = hashlib.sha256(nonce.encode("ascii")).hexdigest()
+        consumed = db.execute(update(MetaOAuthState).where(
+            MetaOAuthState.nonce_hash == nonce_hash,
+            MetaOAuthState.user_id == user_id,
+            MetaOAuthState.purpose == purpose,
+            MetaOAuthState.expires_at > now,
+            MetaOAuthState.consumed_at.is_(None),
+        ).values(consumed_at=now))
+        if consumed.rowcount != 1 or not db.get(User, user_id):
+            db.rollback()
+            raise ValueError
+        # Commit before the provider exchange so a callback cannot be replayed
+        # even if Meta or a later database write fails.
+        db.commit()
+        return user_id
     except Exception as exc:
+        db.rollback()
         raise HTTPException(400, "Meta authorization expired or was invalid. Start the connection again.") from exc
 
 
-def verify_instagram_state(value: str) -> int:
-    user_id = verify_state(value)
-    try:
-        encoded = value.split(".", 1)[0]
-        body = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-        if body.get("purpose") != "instagram_unified":
-            raise ValueError
-        return user_id
-    except Exception as exc:
-        raise HTTPException(400, "Instagram authorization state was invalid. Start the connection again.") from exc
+def require_social_manager(db: Session, user: User) -> None:
+    if not accessible_restaurant_ids(db, user, "social.manage"):
+        raise HTTPException(403, "You do not have permission to manage social connections.")
+
+
+def callback_redirect(frontend: str, *, error_code: str | None = None, success: str | None = None):
+    target = f"{frontend}/?section=Social%20Media"
+    if error_code:
+        return RedirectResponse(target + "&meta_error=" + error_code)
+    if success:
+        return RedirectResponse(target + "&" + success + "=1")
+    return RedirectResponse(target)
 
 
 def connection_for(db: Session, user_id: int) -> SocialConnection | None:
     return db.scalar(select(SocialConnection).where(SocialConnection.owner_user_id == user_id))
+
+
+def token_expired(expires_at: datetime | None) -> bool:
+    if not expires_at:
+        return False
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at <= datetime.now(timezone.utc)
 
 
 def _token_expiry_from_response(response: dict, *, now: datetime | None = None) -> datetime | None:
@@ -312,42 +402,19 @@ def _token_expiry_from_response(response: dict, *, now: datetime | None = None) 
 
 
 def _instagram_account_from_token(token_response: dict, access_token: str) -> dict | None:
-    """Use Unified Login's assigned asset edge, retaining older grant fallbacks."""
+    """Resolve the professional account represented by an Instagram Login token."""
     try:
-        assigned = meta_request("GET", "me/assigned_instagram_accounts", params={
-            "fields": "id,username", "access_token": access_token,
+        profile = instagram_request("GET", "me", params={
+            "fields": "user_id,username", "access_token": access_token,
         })
     except RuntimeError:
-        assigned = {}
-    accounts = assigned.get("data", []) if isinstance(assigned, dict) else []
-    account = next((item for item in accounts if isinstance(item, dict) and item.get("id")), None) if isinstance(accounts, list) else None
-    if account:
-        return account
-
-    # Some Unified Login responses include scoped asset IDs instead of the edge.
-    account_ids = []
-    grants = token_response.get("granular_scopes", []) if isinstance(token_response, dict) else []
-    if isinstance(grants, list):
-        account_scopes = {"instagram_basic", "instagram_content_publish", "instagram_business_basic", "instagram_business_content_publish"}
-        for grant in grants:
-            if isinstance(grant, dict) and grant.get("scope") in account_scopes:
-                target_ids = grant.get("target_ids", [])
-                if isinstance(target_ids, list):
-                    account_ids.extend(str(value) for value in target_ids if str(value).strip())
-    for account_id in dict.fromkeys(account_ids):
-        try:
-            account = meta_request("GET", account_id, params={"fields": "id,username", "access_token": access_token})
-        except RuntimeError:
-            continue
-        if isinstance(account, dict) and account.get("id"):
-            return account
-
-    # Keep the legacy fallback for configurations that expose the account via /me.
-    try:
-        account = meta_request("GET", "me", params={"fields": "id,username", "access_token": access_token})
-    except RuntimeError:
         return None
-    return account if isinstance(account, dict) and account.get("id") else None
+    accounts = profile.get("data", []) if isinstance(profile, dict) else []
+    account = accounts[0] if isinstance(accounts, list) and accounts else profile
+    if not isinstance(account, dict):
+        return None
+    account_id = account.get("user_id") or account.get("id") or (token_response.get("user_id") if isinstance(token_response, dict) else None)
+    return {"id": str(account_id), "username": str(account.get("username") or "")} if account_id else None
 
 
 def validate_generated_image_reference(image_url: str, restaurant_id: int, db: Session, user: User) -> None:
@@ -529,66 +596,77 @@ def connections(db: Session = Depends(get_db), user: User = Depends(get_current_
 
 
 @router.get("/instagram/connect")
-def instagram_connect(user: User = Depends(get_current_user)):
-    if not instagram_unified_configured():
-        raise HTTPException(503, "Instagram Unified Login is not configured on the backend.")
-    state = signed_state(user.id)
-    encoded, signature = state.split(".", 1)
-    body = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-    body["purpose"] = "instagram_unified"
-    encoded = base64.urlsafe_b64encode(json.dumps(body, separators=(",", ":")).encode()).decode().rstrip("=")
-    signature = base64.urlsafe_b64encode(hmac.new(jwt_secret(), encoded.encode(), hashlib.sha256).digest()).decode().rstrip("=")
-    state = encoded + "." + signature
-    params = {"client_id": os.environ["META_APP_ID"].strip(),
-              "config_id": os.environ["META_INSTAGRAM_UNIFIED_CONFIG_ID"].strip(),
+def instagram_connect(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_social_manager(db, user)
+    if not instagram_login_configured():
+        raise HTTPException(503, "Instagram Business Login is not configured on the backend.")
+    state = create_oauth_state(db, user.id, "instagram_business")
+    params = {"client_id": instagram_app_id(),
               "redirect_uri": os.environ["META_INSTAGRAM_REDIRECT_URL"].strip(),
-              "response_type": "code", "override_default_response_type": "true",
-              "prompt": "login", "state": state}
-    return {"authorization_url": f"https://www.facebook.com/{graph_version()}/dialog/oauth?{urlencode(params)}"}
+              "response_type": "code",
+              "scope": "instagram_business_basic,instagram_business_content_publish",
+              "enable_fb_login": "false", "state": state}
+    return {"authorization_url": f"https://www.instagram.com/oauth/authorize?{urlencode(params)}"}
 
 
 @router.get("/instagram/callback")
 def instagram_callback(code: str | None = None, state: str = "", error: str | None = None,
                       error_description: str | None = None, db: Session = Depends(get_db)):
     frontend = os.getenv("FRONTEND_PUBLIC_URL", "http://localhost:3000").rstrip("/")
-    target = f"{frontend}/?section=Social%20Media"
-    user_id = verify_instagram_state(state)
-    if error or not code:
-        return RedirectResponse(target + "&meta_error=" + urlencode({"message": "Instagram authorization was cancelled." if error else "Meta did not return an authorization code."}).split("=", 1)[-1])
-    if not db.get(User, user_id):
-        raise HTTPException(401, "The account that started Instagram authorization no longer exists.")
     try:
-        result = meta_request("GET", "oauth/access_token", params={
-            "client_id": os.environ["META_APP_ID"].strip(),
-            "client_secret": os.environ["META_APP_SECRET"].strip(),
+        user_id = verify_state(state, db, "instagram_business")
+    except HTTPException:
+        return callback_redirect(frontend, error_code="invalid_state")
+    if error or not code:
+        return callback_redirect(frontend, error_code="authorization_cancelled" if error else "missing_code")
+    oauth_user = db.get(User, user_id)
+    if not oauth_user or not accessible_restaurant_ids(db, oauth_user, "social.manage"):
+        return callback_redirect(frontend, error_code="access_denied")
+    try:
+        short_result = instagram_request("POST", "oauth/access_token", host="api", data={
+            "client_id": instagram_app_id(),
+            "client_secret": instagram_app_secret(),
+            "grant_type": "authorization_code",
             "redirect_uri": os.environ["META_INSTAGRAM_REDIRECT_URL"].strip(),
-            "code": code,
+            "code": code.removesuffix("#_"),
         })
-        access_token = str(result.get("access_token") or "")
+        token_data = short_result.get("data", []) if isinstance(short_result, dict) else []
+        token_response = token_data[0] if isinstance(token_data, list) and token_data else short_result
+        access_token = str(token_response.get("access_token") or "") if isinstance(token_response, dict) else ""
         if not access_token:
-            raise RuntimeError("Meta did not return an Instagram access token.")
-        account = _instagram_account_from_token(result, access_token)
+            raise RuntimeError("Instagram did not return an access token.")
+        long_result = instagram_request("GET", "access_token", params={
+            "grant_type": "ig_exchange_token",
+            "client_secret": instagram_app_secret(),
+            "access_token": access_token,
+        })
+        long_token = str(long_result.get("access_token") or "")
+        if not long_token:
+            raise RuntimeError("Instagram did not return a long-lived access token.")
+        account = _instagram_account_from_token(token_response, long_token)
         if not account or not account.get("id"):
-            raise RuntimeError("Meta authorized the app but did not return an Instagram account. Check that the Unified Login configuration includes the Instagram account asset and required permissions.")
+            raise RuntimeError("Instagram authorized the app but did not return a professional account. Check the Instagram Business Login permissions and account access.")
 
         connection = connection_for(db, user_id)
         if not connection:
             connection = SocialConnection(owner_user_id=user_id)
             db.add(connection)
-        connection.instagram_token = encrypt_token(access_token)
-        connection.instagram_token_expires_at = _token_expiry_from_response(result)
+        connection.instagram_token = encrypt_token(long_token)
+        connection.instagram_token_expires_at = _token_expiry_from_response(long_result)
         connection.instagram_id = str(account["id"])
         connection.instagram_username = str(account.get("username", ""))
         connection.connected_at = datetime.now(timezone.utc)
         db.commit()
-        return RedirectResponse(target + "&instagram_connected=1")
-    except Exception:
+        return callback_redirect(frontend, success="instagram_connected")
+    except Exception as exc:
         db.rollback()
-        return RedirectResponse(target + "&meta_error=" + urlencode({"message": "Instagram connection failed. Check backend logs and Meta Unified Login configuration."}).split("=", 1)[-1])
+        logger.warning("Instagram Business Login callback failed exception_type=%s detail=%s", type(exc).__name__, str(exc)[:500])
+        return callback_redirect(frontend, error_code="connection_failed")
 
 
 @router.delete("/instagram/connect", status_code=204)
 def instagram_disconnect(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_social_manager(db, user)
     connection = connection_for(db, user.id)
     if connection:
         connection.instagram_token = ""
@@ -600,11 +678,12 @@ def instagram_disconnect(db: Session = Depends(get_db), user: User = Depends(get
 
 
 @router.get("/meta/connect")
-def meta_connect(user: User = Depends(get_current_user)):
+def meta_connect(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_social_manager(db, user)
     if not meta_configured():
         raise HTTPException(503, "Meta setup is required. Configure META_APP_ID, META_APP_SECRET, META_REDIRECT_URL, and META_GRAPH_API_VERSION on the backend.")
     params = {"client_id": os.environ["META_APP_ID"].strip(), "redirect_uri": os.environ["META_REDIRECT_URL"].strip(),
-              "state": signed_state(user.id), "response_type": "code",
+              "state": create_oauth_state(db, user.id, "facebook"), "response_type": "code",
               "scope": "pages_show_list,pages_read_engagement,pages_manage_posts,instagram_basic,instagram_content_publish"}
     return {"authorization_url": f"https://www.facebook.com/{graph_version()}/dialog/oauth?{urlencode(params)}"}
 
@@ -613,12 +692,15 @@ def meta_connect(user: User = Depends(get_current_user)):
 def meta_callback(code: str | None = None, state: str = "", error: str | None = None,
                   error_description: str | None = None, db: Session = Depends(get_db)):
     frontend = os.getenv("FRONTEND_PUBLIC_URL", "http://localhost:3000").rstrip("/")
-    target = f"{frontend}/?section=Social%20Media"
+    try:
+        user_id = verify_state(state, db, "facebook")
+    except HTTPException:
+        return callback_redirect(frontend, error_code="invalid_state")
     if error or not code:
-        return RedirectResponse(target + "&meta_error=" + ("Meta authorization was cancelled." if error else "Meta did not return an authorization code."))
-    user_id = verify_state(state)
-    if not db.get(User, user_id):
-        raise HTTPException(401, "The account that started Meta authorization no longer exists.")
+        return callback_redirect(frontend, error_code="authorization_cancelled" if error else "missing_code")
+    oauth_user = db.get(User, user_id)
+    if not oauth_user or not accessible_restaurant_ids(db, oauth_user, "social.manage"):
+        return callback_redirect(frontend, error_code="access_denied")
     try:
         token = meta_request("GET", "oauth/access_token", params={"client_id": os.environ["META_APP_ID"].strip(),
             "client_secret": os.environ["META_APP_SECRET"].strip(), "redirect_uri": os.environ["META_REDIRECT_URL"].strip(), "code": code})
@@ -630,23 +712,29 @@ def meta_callback(code: str | None = None, state: str = "", error: str | None = 
             connection = SocialConnection(owner_user_id=user_id)
             db.add(connection)
         connection.user_token = encrypt_token(long_token["access_token"])
+        connection.user_token_expires_at = _token_expiry_from_response(long_token)
         connection.page_id = connection.page_name = connection.page_token = ""
+        connection.page_token_expires_at = None
         connection.instagram_id = connection.instagram_username = ""
         connection.connected_at = datetime.now(timezone.utc)
         db.commit()
-        return RedirectResponse(target + "&meta_connected=1")
+        return callback_redirect(frontend, success="meta_connected")
     except Exception as exc:
         db.rollback()
-        return RedirectResponse(target + "&meta_error=" + urlencode({"message": str(exc)[:350]}).split("=", 1)[-1])
+        logger.warning("Facebook OAuth exchange failed exception_type=%s", type(exc).__name__)
+        return callback_redirect(frontend, error_code="connection_failed")
 
 
 @router.get("/meta/pages")
 def meta_pages(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_social_manager(db, user)
     connection = connection_for(db, user.id)
     if not meta_configured():
         raise HTTPException(503, "Meta setup is required before connecting an account.")
     if not connection or not connection.user_token:
         raise HTTPException(409, "Connect your Meta account first.")
+    if token_expired(connection.user_token_expires_at):
+        raise HTTPException(409, "The Meta user access token has expired. Reconnect Meta to select a Page.")
     try:
         result = meta_request("GET", "me/accounts", params={"fields": "id,name,access_token,instagram_business_account{id,username},connected_instagram_account{id,username}", "access_token": decrypt_token(connection.user_token)})
         return [{"id": row["id"], "name": row.get("name", "Facebook Page"),
@@ -657,9 +745,12 @@ def meta_pages(db: Session = Depends(get_db), user: User = Depends(get_current_u
 
 @router.post("/meta/select")
 def select_meta_page(payload: PageSelection, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_social_manager(db, user)
     connection = connection_for(db, user.id)
     if not connection or not connection.user_token:
         raise HTTPException(409, "Connect your Meta account first.")
+    if token_expired(connection.user_token_expires_at):
+        raise HTTPException(409, "The Meta user access token has expired. Reconnect Meta to select a Page.")
     try:
         result = meta_request("GET", "me/accounts", params={"fields": "id,name,access_token,instagram_business_account{id,username},connected_instagram_account{id,username}", "access_token": decrypt_token(connection.user_token)})
         page = next((item for item in result.get("data", []) if str(item.get("id")) == payload.page_id), None)
@@ -671,6 +762,7 @@ def select_meta_page(payload: PageSelection, db: Session = Depends(get_db), user
         connection.page_id = str(page["id"])
         connection.page_name = str(page.get("name", "Facebook Page"))
         connection.page_token = encrypt_token(page.get("access_token", ""))
+        connection.page_token_expires_at = _token_expiry_from_response(page)
         connection.instagram_id = str(ig.get("id", "")) if payload.instagram_id else ""
         connection.instagram_username = str(ig.get("username", "")) if payload.instagram_id else ""
         db.commit()
@@ -683,6 +775,7 @@ def select_meta_page(payload: PageSelection, db: Session = Depends(get_db), user
 
 @router.delete("/meta/connect", status_code=204)
 def meta_disconnect(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    require_social_manager(db, user)
     connection = connection_for(db, user.id)
     if connection:
         if connection.user_token and meta_configured() and not connection.instagram_token:
@@ -692,9 +785,11 @@ def meta_disconnect(db: Session = Depends(get_db), user: User = Depends(get_curr
                 # Clear local credentials even if Meta revocation is temporarily unavailable.
                 pass
         connection.user_token = ""
+        connection.user_token_expires_at = None
         connection.page_id = ""
         connection.page_name = ""
         connection.page_token = ""
+        connection.page_token_expires_at = None
         if not connection.instagram_token:
             db.delete(connection)
         db.commit()
@@ -791,19 +886,22 @@ def publish_post(db: Session, row: SocialPost) -> dict:
     try:
         if row.platform == "facebook" and not meta_configured():
             raise RuntimeError("Meta setup is required. Configure the Meta app credentials on the backend.")
-        if row.platform == "instagram" and not (instagram_unified_configured() or meta_configured()):
-            raise RuntimeError("Instagram Unified Login or Meta Facebook Login credentials are required on the backend.")
+        if row.platform == "instagram" and not (instagram_login_configured() or meta_configured()):
+            raise RuntimeError("Instagram Business Login credentials are required on the backend.")
         connection = connection_for(db, row.owner_user_id)
         if not connection or (row.platform == "facebook" and not connection.page_token):
             raise RuntimeError("Connect Meta and select a Facebook Page before publishing to Facebook.")
         if row.platform == "instagram" and not connection.instagram_id:
             raise RuntimeError("Connect an Instagram Business or Creator account before publishing to Instagram.")
         if row.platform == "instagram" and connection.instagram_token and connection.instagram_token_expires_at:
-            token_expiry = connection.instagram_token_expires_at
-            if token_expiry.tzinfo is None:
-                token_expiry = token_expiry.replace(tzinfo=timezone.utc)
-            if token_expiry <= datetime.now(timezone.utc):
+            if token_expired(connection.instagram_token_expires_at):
                 raise RuntimeError("The Instagram access token has expired. Reconnect Instagram before publishing.")
+        if row.platform == "facebook" and connection.page_token_expires_at:
+            if token_expired(connection.page_token_expires_at):
+                raise RuntimeError("The Facebook Page access token has expired. Reconnect Meta before publishing.")
+        if row.platform == "instagram" and not connection.instagram_token and connection.page_token_expires_at:
+            if token_expired(connection.page_token_expires_at):
+                raise RuntimeError("The linked Instagram access token has expired. Reconnect Meta before publishing.")
         if not row.image_url:
             raise RuntimeError("Add an image before publishing. Meta photo publishing requires a public image URL.")
         if not row.caption.strip():
@@ -820,13 +918,14 @@ def publish_post(db: Session, row: SocialPost) -> dict:
             result = meta_request("POST", f"{connection.page_id}/photos", data={"url": image_url, "caption": row.caption, "access_token": token})
             platform_id = str(result.get("post_id") or result.get("id") or "")
         else:
-            media = meta_request("POST", f"{connection.instagram_id}/media", data={"image_url": image_url, "caption": row.caption, "access_token": token})
+            request = instagram_request if connection.instagram_token else meta_request
+            media = request("POST", f"{connection.instagram_id}/media", data={"image_url": image_url, "caption": row.caption, "access_token": token})
             container_id = str(media.get("id") or "")
             if not container_id:
                 raise RuntimeError("Meta did not return an Instagram media container ID.")
             ready = False
             for attempt in range(12):
-                status = meta_request("GET", container_id, params={"fields": "status_code", "access_token": token})
+                status = request("GET", container_id, params={"fields": "status_code", "access_token": token})
                 state = status.get("status_code")
                 if state == "FINISHED":
                     ready = True
@@ -837,7 +936,7 @@ def publish_post(db: Session, row: SocialPost) -> dict:
                     time.sleep(1)
             if not ready:
                 raise RuntimeError("Meta is still processing this Instagram image. Try publishing again shortly.")
-            result = meta_request("POST", f"{connection.instagram_id}/media_publish", data={"creation_id": container_id, "access_token": token})
+            result = request("POST", f"{connection.instagram_id}/media_publish", data={"creation_id": container_id, "access_token": token})
             platform_id = str(result.get("id") or "")
         if not platform_id:
             raise RuntimeError("Meta accepted the request without returning a platform post ID. Check the platform before retrying.")
