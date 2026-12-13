@@ -1,6 +1,7 @@
 import hashlib
 import base64
 import json
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 import pytest
@@ -988,6 +989,35 @@ def test_instagram_token_expiry_parser_uses_only_explicit_meta_fields():
     assert social_api._token_expiry_from_response({"expires_at": 1795305600}, now=now) == datetime.fromtimestamp(1795305600, tz=timezone.utc)
 
 
+def test_instagram_token_exchange_endpoint_is_unversioned(monkeypatch):
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v27.0")
+    calls = []
+
+    def fake_request(method, url, *, params=None, data=None, timeout=25):
+        calls.append((method, url, params))
+        return httpx.Response(200, json={"access_token": "safe-test-token"})
+
+    monkeypatch.setattr(social_api.httpx, "request", fake_request)
+    social_api.instagram_request("GET", "access_token", params={"grant_type": "ig_exchange_token"})
+    social_api.instagram_request("GET", "me", params={"fields": "user_id,username"})
+
+    assert calls[0][1] == "https://graph.instagram.com/access_token"
+    assert calls[1][1] == "https://graph.instagram.com/v27.0/me"
+
+
+def test_instagram_oauth_access_log_filter_removes_callback_query():
+    state = "private-oauth-state"
+    code = "private-authorization-code"
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1", "GET", f"/api/v1/social/instagram/callback?state={state}&code={code}", "1.1", 307), None,
+    )
+
+    assert social_api.InstagramOAuthAccessLogFilter().filter(record)
+    assert record.args[2] == "/api/v1/social/instagram/callback"
+    assert state not in record.getMessage() and code not in record.getMessage()
+
+
 def test_instagram_login_callback_keeps_unknown_expiry(monkeypatch):
     client.post("/api/v1/restaurants", json={"name": "Instagram Account Kitchen"})
     monkeypatch.setenv("META_APP_ID", "unified-app")
@@ -1022,6 +1052,52 @@ def test_instagram_login_callback_keeps_unknown_expiry(monkeypatch):
     status = client.get("/api/v1/social/connections").json()
     assert status["instagram_token_expiry_status"] == "unknown"
     assert "expiry metadata" in status["instagram"]["message"]
+
+
+def test_instagram_callback_logs_safe_failure_stage_and_connections_status(monkeypatch, caplog):
+    caplog.set_level("INFO")
+    client.post("/api/v1/restaurants", json={"name": "Instagram Diagnostic Kitchen"})
+    for key, value in {
+        "META_APP_ID": "diagnostic-app",
+        "META_APP_SECRET": "diagnostic-secret-never-log",
+        "META_INSTAGRAM_REDIRECT_URL": "http://localhost:8000/api/v1/social/instagram/callback",
+        "META_GRAPH_API_VERSION": "v27.0",
+        "META_TOKEN_ENCRYPTION_KEY": "diagnostic-encryption-never-log",
+    }.items():
+        monkeypatch.setenv(key, value)
+    from urllib.parse import parse_qs, urlsplit
+    auth = client.get("/api/v1/social/instagram/connect").json()["authorization_url"]
+    state = parse_qs(urlsplit(auth).query)["state"][0]
+    short_token = "short-lived-token-never-log"
+
+    def fail_long_lived_exchange(method, path, *, params=None, data=None, host="graph", timeout=25):
+        if host == "api":
+            return {"data": [{"access_token": short_token, "user_id": "880"}]}
+        assert path == "access_token"
+        raise social_api.InstagramAPIError(
+            f"provider included {short_token} and diagnostic-secret-never-log",
+            http_status=400, error_type="OAuthException", error_code=190,
+        )
+
+    monkeypatch.setattr(social_api, "instagram_request", fail_long_lived_exchange)
+    callback = client.get("/api/v1/social/instagram/callback", params={
+        "state": state, "code": "authorization-code-never-log",
+    }, follow_redirects=False)
+    assert callback.status_code == 307 and "meta_error=connection_failed" in callback.headers["location"]
+    social_events = "\n".join(record.getMessage() for record in caplog.records if record.name == "app.api.social")
+    assert "stage=long_lived_token_exchange" in social_events
+    assert "provider_http_status=400" in social_events
+    assert "provider_error_type=OAuthException" in social_events
+    assert "provider_error_code=190" in social_events
+    for secret in (state, "authorization-code-never-log", short_token, "diagnostic-secret-never-log", "diagnostic-encryption-never-log"):
+        assert secret not in social_events
+
+    caplog.clear()
+    status = client.get("/api/v1/social/connections")
+    assert status.status_code == 200 and status.json()["instagram"]["connected"] is False
+    assert "social_connections_status instagram_connected=False" in "\n".join(
+        record.getMessage() for record in caplog.records if record.name == "app.api.social"
+    )
 
 
 def test_expired_instagram_token_requires_reconnection(monkeypatch):

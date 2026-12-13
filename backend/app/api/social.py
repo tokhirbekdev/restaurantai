@@ -40,6 +40,43 @@ logger = logging.getLogger(__name__)
 GRAPH_ROOT = "https://graph.facebook.com"
 
 
+def _safe_diagnostic_value(value) -> str | None:
+    """Keep provider diagnostics to short machine codes, never free-form text."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        value = str(value)
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value):
+        return value
+    return None
+
+
+class InstagramAPIError(RuntimeError):
+    def __init__(self, message: str, *, http_status: int, error_type=None, error_code=None):
+        super().__init__(message)
+        self.http_status = http_status
+        self.provider_error_type = _safe_diagnostic_value(error_type)
+        self.provider_error_code = _safe_diagnostic_value(error_code)
+
+
+class InstagramOAuthAccessLogFilter(logging.Filter):
+    """Keep OAuth codes and state out of standard Uvicorn access logs."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3:
+            path = args[2]
+            if isinstance(path, str) and path.startswith("/api/v1/social/instagram/callback?"):
+                safe_args = list(args)
+                safe_args[2] = path.split("?", 1)[0]
+                record.args = tuple(safe_args)
+        return True
+
+
+access_logger = logging.getLogger("uvicorn.access")
+if not any(isinstance(item, InstagramOAuthAccessLogFilter) for item in access_logger.filters):
+    access_logger.addFilter(InstagramOAuthAccessLogFilter())
+
+
 class PostIn(BaseModel):
     restaurant_id: int
     platform: str = Field(pattern="^(instagram|facebook)$")
@@ -273,7 +310,13 @@ def instagram_request(method: str, path: str, *, params=None, data=None, host="g
     if host == "api":
         url = f"https://api.instagram.com/{path.lstrip('/')}"
     elif host == "graph":
-        url = f"https://graph.instagram.com/{graph_version()}/{path.lstrip('/')}"
+        normalized_path = path.lstrip("/")
+        # Instagram's token exchange endpoints are explicitly unversioned;
+        # account and publishing Graph API endpoints are versioned.
+        if normalized_path in {"access_token", "refresh_access_token"}:
+            url = f"https://graph.instagram.com/{normalized_path}"
+        else:
+            url = f"https://graph.instagram.com/{graph_version()}/{normalized_path}"
     else:
         raise ValueError("Unsupported Instagram API host.")
     try:
@@ -288,7 +331,15 @@ def instagram_request(method: str, path: str, *, params=None, data=None, host="g
                        (data or {}).get("access_token"), (data or {}).get("client_secret")):
             if secret:
                 message = str(message).replace(str(secret), "[redacted]")
-        raise RuntimeError(str(message)[:1000])
+        provider_type = None
+        provider_code = None
+        if isinstance(payload, dict):
+            provider_type = (error.get("type") if isinstance(error, dict) else None) or payload.get("error_type")
+            provider_code = error.get("code") if isinstance(error, dict) else payload.get("code")
+        raise InstagramAPIError(
+            str(message)[:1000], http_status=response.status_code,
+            error_type=provider_type, error_code=provider_code,
+        )
     return payload
 
 
@@ -403,12 +454,9 @@ def _token_expiry_from_response(response: dict, *, now: datetime | None = None) 
 
 def _instagram_account_from_token(token_response: dict, access_token: str) -> dict | None:
     """Resolve the professional account represented by an Instagram Login token."""
-    try:
-        profile = instagram_request("GET", "me", params={
-            "fields": "user_id,username", "access_token": access_token,
-        })
-    except RuntimeError:
-        return None
+    profile = instagram_request("GET", "me", params={
+        "fields": "user_id,username", "access_token": access_token,
+    })
     accounts = profile.get("data", []) if isinstance(profile, dict) else []
     account = accounts[0] if isinstance(accounts, list) and accounts else profile
     if not isinstance(account, dict):
@@ -592,7 +640,12 @@ def get_generated_image(image_id: str, db: Session = Depends(get_db), user: User
 
 @router.get("/connections")
 def connections(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return connection_status(connection_for(db, user.id))
+    status = connection_status(connection_for(db, user.id))
+    logger.info(
+        "social_connections_status instagram_connected=%s instagram_configured=%s instagram_token_expiry=%s",
+        status["instagram"]["connected"], status["instagram_configured"], status["instagram_token_expiry_status"],
+    )
+    return status
 
 
 @router.get("/instagram/connect")
@@ -613,15 +666,24 @@ def instagram_connect(db: Session = Depends(get_db), user: User = Depends(get_cu
 def instagram_callback(code: str | None = None, state: str = "", error: str | None = None,
                       error_description: str | None = None, db: Session = Depends(get_db)):
     frontend = os.getenv("FRONTEND_PUBLIC_URL", "http://localhost:3000").rstrip("/")
+    stage = "state_validation"
     try:
         user_id = verify_state(state, db, "instagram_business")
     except HTTPException:
+        logger.warning("instagram_oauth_callback_failed stage=state_validation reason=invalid_or_expired_state")
         return callback_redirect(frontend, error_code="invalid_state")
     if error or not code:
+        reason = "provider_denied" if error else "missing_code"
+        logger.info(
+            "instagram_oauth_callback_stopped stage=authorization reason=%s provider_error=%s",
+            reason, _safe_diagnostic_value(error),
+        )
         return callback_redirect(frontend, error_code="authorization_cancelled" if error else "missing_code")
     oauth_user = db.get(User, user_id)
     if not oauth_user or not accessible_restaurant_ids(db, oauth_user, "social.manage"):
+        logger.warning("instagram_oauth_callback_failed stage=authorization reason=access_denied")
         return callback_redirect(frontend, error_code="access_denied")
+    stage = "authorization_code_exchange"
     try:
         short_result = instagram_request("POST", "oauth/access_token", host="api", data={
             "client_id": instagram_app_id(),
@@ -635,6 +697,7 @@ def instagram_callback(code: str | None = None, state: str = "", error: str | No
         access_token = str(token_response.get("access_token") or "") if isinstance(token_response, dict) else ""
         if not access_token:
             raise RuntimeError("Instagram did not return an access token.")
+        stage = "long_lived_token_exchange"
         long_result = instagram_request("GET", "access_token", params={
             "grant_type": "ig_exchange_token",
             "client_secret": instagram_app_secret(),
@@ -643,10 +706,12 @@ def instagram_callback(code: str | None = None, state: str = "", error: str | No
         long_token = str(long_result.get("access_token") or "")
         if not long_token:
             raise RuntimeError("Instagram did not return a long-lived access token.")
+        stage = "account_lookup"
         account = _instagram_account_from_token(token_response, long_token)
         if not account or not account.get("id"):
             raise RuntimeError("Instagram authorized the app but did not return a professional account. Check the Instagram Business Login permissions and account access.")
 
+        stage = "token_persistence"
         connection = connection_for(db, user_id)
         if not connection:
             connection = SocialConnection(owner_user_id=user_id)
@@ -657,10 +722,19 @@ def instagram_callback(code: str | None = None, state: str = "", error: str | No
         connection.instagram_username = str(account.get("username", ""))
         connection.connected_at = datetime.now(timezone.utc)
         db.commit()
+        logger.info("instagram_oauth_callback_succeeded stage=complete account_persisted=true token_expiry=%s",
+                    "known" if connection.instagram_token_expires_at else "unknown")
         return callback_redirect(frontend, success="instagram_connected")
     except Exception as exc:
         db.rollback()
-        logger.warning("Instagram Business Login callback failed exception_type=%s detail=%s", type(exc).__name__, str(exc)[:500])
+        provider_error = exc if isinstance(exc, InstagramAPIError) else None
+        logger.warning(
+            "instagram_oauth_callback_failed stage=%s exception_type=%s provider_http_status=%s provider_error_type=%s provider_error_code=%s",
+            stage, type(exc).__name__,
+            provider_error.http_status if provider_error else None,
+            provider_error.provider_error_type if provider_error else None,
+            provider_error.provider_error_code if provider_error else None,
+        )
         return callback_redirect(frontend, error_code="connection_failed")
 
 

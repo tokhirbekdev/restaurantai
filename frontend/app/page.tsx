@@ -159,7 +159,10 @@ export default function Dashboard() {
       access_denied: "Your social management access changed. Ask an administrator for access and try again.",
       connection_failed: "Instagram could not finish connecting. Check Instagram Business Login credentials and the backend logs, then try again.",
     };
-    const callback = (metaError ? metaErrorMessages[metaError] || "Meta could not complete the connection. Try again." : "") || (params.has("instagram_connected") ? "Instagram connected successfully." : params.has("meta_connected") ? "Meta account connected successfully." : "");
+    const safeUnknownMetaError = metaError && /^[A-Za-z0-9_.-]{1,64}$/.test(metaError) ? metaError : "";
+    const callback = (metaError ? metaErrorMessages[metaError] || (safeUnknownMetaError
+      ? `Instagram connection failed (${safeUnknownMetaError}). Check backend callback logs and try again.`
+      : "Meta could not complete the connection. Try again.") : "") || (params.has("instagram_connected") ? "Instagram connected successfully." : params.has("meta_connected") ? "Meta account connected successfully." : "");
     if (callback) {
       setToast(callback);
       window.setTimeout(() => setToast(""), 5000);
