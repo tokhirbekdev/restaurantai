@@ -57,3 +57,24 @@ def test_meta_oauth_migration_repairs_columns_idempotently_and_preserves_rows():
         ).one() == (41, "existing-token")
 
     engine.dispose()
+
+
+def test_instagram_business_identity_migration_preserves_existing_connections():
+    migration_path = Path(__file__).parents[1] / "migrations" / "versions" / "0019_instagram_business_identity.py"
+    spec = importlib.util.spec_from_file_location("migration_0019_instagram_business_identity", migration_path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE social_connections (id INTEGER PRIMARY KEY, instagram_token TEXT NOT NULL DEFAULT '')"
+        )
+        connection.exec_driver_sql("INSERT INTO social_connections (id, instagram_token) VALUES (1, 'encrypted')")
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.upgrade()
+        columns = {column["name"] for column in sa.inspect(connection).get_columns("social_connections")}
+        assert {"instagram_client_business_id", "instagram_system_user_id"} <= columns
+        assert connection.exec_driver_sql(
+            "SELECT instagram_token, instagram_client_business_id, instagram_system_user_id FROM social_connections WHERE id=1"
+        ).one() == ("encrypted", "", "")
+    engine.dispose()

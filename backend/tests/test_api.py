@@ -916,11 +916,13 @@ def test_meta_setup_state_oauth_and_page_tokens_stay_server_side(monkeypatch):
         assert social_api.decrypt_token(connection.page_token) == "page-secret-token"
 
 
-def test_instagram_business_login_state_and_token_storage(monkeypatch):
-    client.post("/api/v1/restaurants", json={"name": "Instagram Login Kitchen"})
+def test_instagram_unified_login_state_exchange_account_lookup_and_token_storage(monkeypatch):
+    client.post("/api/v1/restaurants", json={"name": "Instagram Unified Login Kitchen"})
     monkeypatch.setenv("META_APP_ID", "unified-app")
     monkeypatch.setenv("META_APP_SECRET", "private-app-secret")
-    monkeypatch.setenv("META_INSTAGRAM_REDIRECT_URL", "http://localhost:8000/api/v1/social/instagram/callback")
+    monkeypatch.setenv("META_INSTAGRAM_UNIFIED_CONFIG_ID", "1481217723919007")
+    monkeypatch.setenv("META_INSTAGRAM_REDIRECT_URL", "https://restaurantai-1.onrender.com/api/v1/social/instagram/callback")
+    monkeypatch.setenv("FRONTEND_PUBLIC_URL", "https://restaurantai-1nh7.vercel.app")
     monkeypatch.setenv("META_GRAPH_API_VERSION", "v27.0")
     monkeypatch.setenv("META_TOKEN_ENCRYPTION_KEY", "test-encryption-key")
     response = client.get("/api/v1/social/instagram/connect")
@@ -928,12 +930,13 @@ def test_instagram_business_login_state_and_token_storage(monkeypatch):
     from urllib.parse import parse_qs, urlsplit
     auth = urlsplit(response.json()["authorization_url"])
     params = parse_qs(auth.query)
-    assert auth.scheme == "https" and auth.netloc == "www.instagram.com" and auth.path == "/oauth/authorize"
+    assert auth.scheme == "https" and auth.netloc == "www.facebook.com" and auth.path == "/v27.0/dialog/oauth"
     assert params["client_id"] == ["unified-app"]
-    assert params["scope"] == ["instagram_business_basic,instagram_business_content_publish"]
-    assert params["enable_fb_login"] == ["false"]
-    assert "config_id" not in params and "prompt" not in params
-    expected_redirect = "http://localhost:8000/api/v1/social/instagram/callback"
+    assert params["config_id"] == ["1481217723919007"]
+    assert params["response_type"] == ["code"]
+    assert params["override_default_response_type"] == ["true"]
+    assert "scope" not in params and "enable_fb_login" not in params
+    expected_redirect = "https://restaurantai-1.onrender.com/api/v1/social/instagram/callback"
     assert params["redirect_uri"] == [expected_redirect]
     state = params["state"][0]
     encoded_state = state.split(".")[0]
@@ -943,32 +946,38 @@ def test_instagram_business_login_state_and_token_storage(monkeypatch):
     assert invalid.status_code == 307 and "meta_error=invalid_state" in invalid.headers["location"]
 
     calls = []
-    def fake_instagram(method, path, *, params=None, data=None, host="graph", timeout=25):
-        calls.append((method, path, params, data, host))
-        if host == "api":
-            assert method == "POST" and path == "oauth/access_token"
-            assert data["redirect_uri"] == expected_redirect and data["grant_type"] == "authorization_code"
-            assert data["client_id"] == "unified-app" and data["client_secret"] == "private-app-secret"
-            return {"data": [{"access_token": "short-lived-token", "user_id": "770", "permissions": "instagram_business_basic,instagram_business_content_publish"}]}
-        if path == "access_token":
-            assert params["grant_type"] == "ig_exchange_token"
-            assert params["access_token"] == "short-lived-token"
-            return {"access_token": "long-lived-private-token", "expires_in": 5184000}
-        assert path == "me" and params["fields"] == "user_id,username"
-        assert params["access_token"] == "long-lived-private-token"
-        return {"data": [{"user_id": "770", "username": "instagram_kitchen"}]}
+    def fake_meta(method, path, *, params=None, data=None, timeout=25):
+        calls.append((method, path, params, data))
+        if path == "oauth/access_token":
+            assert method == "GET"
+            assert "redirect_uri" not in params and params["code"] == "temporary-code"
+            assert params["client_id"] == "unified-app" and params["client_secret"] == "private-app-secret"
+            return {"access_token": "unified-user-token", "expires_in": 5184000}
+        if path == "me":
+            assert method == "GET" and params["fields"] == "id,client_business_id"
+            assert params["access_token"] == "unified-user-token"
+            return {"id": "system-user-55", "client_business_id": "business-55"}
+        assert path == "me/assigned_instagram_accounts"
+        assert method == "GET" and params["fields"] == "id,username"
+        assert params["access_token"] == "unified-user-token"
+        return {"data": [{"id": "770", "username": "instagram_kitchen"}]}
 
-    monkeypatch.setattr(social_api, "instagram_request", fake_instagram)
+    monkeypatch.setattr(social_api, "meta_request", fake_meta)
     callback = client.get("/api/v1/social/instagram/callback", params={"state": state, "code": "temporary-code"}, follow_redirects=False)
     assert callback.status_code == 307 and "instagram_connected=1" in callback.headers["location"]
-    assert [call[1] for call in calls] == ["oauth/access_token", "access_token", "me"]
+    assert callback.headers["location"].startswith(
+        "https://restaurantai-1nh7.vercel.app/?section=Social%20Media&instagram_connected=1"
+    )
+    assert [call[1] for call in calls] == ["oauth/access_token", "me", "me/assigned_instagram_accounts"]
     replay = client.get("/api/v1/social/instagram/callback", params={"state": state, "code": "temporary-code"}, follow_redirects=False)
     assert replay.status_code == 307 and "meta_error=invalid_state" in replay.headers["location"]
     with TestingSession() as db:
         connection = db.scalar(select(SocialConnection))
-        assert connection.instagram_token != "long-lived-private-token"
-        assert social_api.decrypt_token(connection.instagram_token) == "long-lived-private-token"
+        assert connection.instagram_token != "unified-user-token"
+        assert social_api.decrypt_token(connection.instagram_token) == "unified-user-token"
         assert connection.instagram_id == "770" and connection.instagram_username == "instagram_kitchen"
+        assert connection.instagram_client_business_id == "business-55"
+        assert connection.instagram_system_user_id == "system-user-55"
         assert connection.instagram_token_expires_at is not None
         assert connection.instagram_token_expires_at.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc)
     status = client.get("/api/v1/social/connections").json()
@@ -979,6 +988,9 @@ def test_instagram_business_login_state_and_token_storage(monkeypatch):
     assert client.get("/api/v1/social/connections").json()["instagram"]["connected"] is True
     assert client.delete("/api/v1/social/instagram/connect").status_code == 204
     assert client.get("/api/v1/social/connections").json()["instagram"]["connected"] is False
+    with TestingSession() as db:
+        connection = db.scalar(select(SocialConnection))
+        assert connection.instagram_client_business_id == "" and connection.instagram_system_user_id == ""
 
 
 def test_instagram_token_expiry_parser_uses_only_explicit_meta_fields():
@@ -989,7 +1001,7 @@ def test_instagram_token_expiry_parser_uses_only_explicit_meta_fields():
     assert social_api._token_expiry_from_response({"expires_at": 1795305600}, now=now) == datetime.fromtimestamp(1795305600, tz=timezone.utc)
 
 
-def test_instagram_token_exchange_endpoint_is_unversioned(monkeypatch):
+def test_instagram_unified_token_exchange_and_assigned_accounts_use_meta_graph(monkeypatch):
     monkeypatch.setenv("META_GRAPH_API_VERSION", "v27.0")
     calls = []
 
@@ -998,30 +1010,33 @@ def test_instagram_token_exchange_endpoint_is_unversioned(monkeypatch):
         return httpx.Response(200, json={"access_token": "safe-test-token"})
 
     monkeypatch.setattr(social_api.httpx, "request", fake_request)
-    social_api.instagram_request("GET", "access_token", params={"grant_type": "ig_exchange_token"})
-    social_api.instagram_request("GET", "me", params={"fields": "user_id,username"})
+    social_api.meta_request("GET", "oauth/access_token", params={"code": "one-time-code"})
+    social_api._instagram_account_from_token({}, "unified-user-token")
 
-    assert calls[0][1] == "https://graph.instagram.com/access_token"
-    assert calls[1][1] == "https://graph.instagram.com/v27.0/me"
+    assert calls[0][1] == "https://graph.facebook.com/v27.0/oauth/access_token"
+    assert calls[1][1] == "https://graph.facebook.com/v27.0/me/assigned_instagram_accounts"
 
 
 def test_instagram_oauth_access_log_filter_removes_callback_query():
-    state = "private-oauth-state"
-    code = "private-authorization-code"
-    record = logging.LogRecord(
-        "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
-        ("127.0.0.1", "GET", f"/api/v1/social/instagram/callback?state={state}&code={code}", "1.1", 307), None,
-    )
+    for callback_path in ("instagram", "meta"):
+        state = f"private-{callback_path}-oauth-state"
+        code = f"private-{callback_path}-authorization-code"
+        path = f"/api/v1/social/{callback_path}/callback?state={state}&code={code}"
+        record = logging.LogRecord(
+            "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1", "GET", path, "1.1", 307), None,
+        )
 
-    assert social_api.InstagramOAuthAccessLogFilter().filter(record)
-    assert record.args[2] == "/api/v1/social/instagram/callback"
-    assert state not in record.getMessage() and code not in record.getMessage()
+        assert social_api.InstagramOAuthAccessLogFilter().filter(record)
+        assert record.args[2] == f"/api/v1/social/{callback_path}/callback"
+        assert state not in record.getMessage() and code not in record.getMessage()
 
 
-def test_instagram_login_callback_keeps_unknown_expiry(monkeypatch):
+def test_instagram_unified_login_callback_keeps_unknown_expiry(monkeypatch):
     client.post("/api/v1/restaurants", json={"name": "Instagram Account Kitchen"})
     monkeypatch.setenv("META_APP_ID", "unified-app")
     monkeypatch.setenv("META_APP_SECRET", "private-app-secret")
+    monkeypatch.setenv("META_INSTAGRAM_UNIFIED_CONFIG_ID", "selected-config")
     monkeypatch.setenv("META_INSTAGRAM_REDIRECT_URL", "http://localhost:8000/api/v1/social/instagram/callback")
     monkeypatch.setenv("META_GRAPH_API_VERSION", "v27.0")
     monkeypatch.setenv("META_TOKEN_ENCRYPTION_KEY", "test-encryption-key")
@@ -1030,24 +1045,24 @@ def test_instagram_login_callback_keeps_unknown_expiry(monkeypatch):
     state = parse_qs(urlsplit(auth).query)["state"][0]
     calls = []
 
-    def fake_instagram(method, path, *, params=None, data=None, host="graph", timeout=25):
-        calls.append((method, path, params, host))
-        if host == "api":
-            return {"access_token": "short-token", "user_id": "881"}
-        if path == "access_token":
-            return {"access_token": "fallback-token"}
+    def fake_meta(method, path, *, params=None, data=None, timeout=25):
+        calls.append((method, path, params))
+        if path == "oauth/access_token":
+            return {"access_token": "unified-token"}
         if path == "me":
-            return {"user_id": "881", "username": "fallback_kitchen"}
+            return {"id": "system-user-66", "client_business_id": "business-66"}
+        if path == "me/assigned_instagram_accounts":
+            return {"data": [{"id": "881", "username": "fallback_kitchen"}]}
         raise AssertionError(f"Unexpected Meta request: {path}")
 
-    monkeypatch.setattr(social_api, "instagram_request", fake_instagram)
+    monkeypatch.setattr(social_api, "meta_request", fake_meta)
     callback = client.get("/api/v1/social/instagram/callback", params={"state": state, "code": "one-time-code"}, follow_redirects=False)
     assert callback.status_code == 307 and "instagram_connected=1" in callback.headers["location"]
-    assert [call[1] for call in calls] == ["oauth/access_token", "access_token", "me"]
-    assert calls[2][2]["fields"] == "user_id,username"
+    assert [call[1] for call in calls] == ["oauth/access_token", "me", "me/assigned_instagram_accounts"]
+    assert calls[2][2]["fields"] == "id,username"
     with TestingSession() as db:
         connection = db.scalar(select(SocialConnection))
-        assert connection.instagram_id == "881"
+        assert connection.instagram_id == "881" and connection.instagram_client_business_id == "business-66"
         assert connection.instagram_token_expires_at is None
     status = client.get("/api/v1/social/connections").json()
     assert status["instagram_token_expiry_status"] == "unknown"
@@ -1060,6 +1075,7 @@ def test_instagram_callback_logs_safe_failure_stage_and_connections_status(monke
     for key, value in {
         "META_APP_ID": "diagnostic-app",
         "META_APP_SECRET": "diagnostic-secret-never-log",
+        "META_INSTAGRAM_UNIFIED_CONFIG_ID": "selected-config",
         "META_INSTAGRAM_REDIRECT_URL": "http://localhost:8000/api/v1/social/instagram/callback",
         "META_GRAPH_API_VERSION": "v27.0",
         "META_TOKEN_ENCRYPTION_KEY": "diagnostic-encryption-never-log",
@@ -1068,28 +1084,24 @@ def test_instagram_callback_logs_safe_failure_stage_and_connections_status(monke
     from urllib.parse import parse_qs, urlsplit
     auth = client.get("/api/v1/social/instagram/connect").json()["authorization_url"]
     state = parse_qs(urlsplit(auth).query)["state"][0]
-    short_token = "short-lived-token-never-log"
+    unified_token = "unified-user-token-never-log"
 
-    def fail_long_lived_exchange(method, path, *, params=None, data=None, host="graph", timeout=25):
-        if host == "api":
-            return {"data": [{"access_token": short_token, "user_id": "880"}]}
-        assert path == "access_token"
-        raise social_api.InstagramAPIError(
-            f"provider included {short_token} and diagnostic-secret-never-log",
-            http_status=400, error_type="OAuthException", error_code=190,
-        )
+    def fail_account_lookup(method, path, *, params=None, data=None, timeout=25):
+        if path == "oauth/access_token":
+            return {"access_token": unified_token}
+        if path == "me":
+            return {"id": "system-user", "client_business_id": "client-business"}
+        assert path == "me/assigned_instagram_accounts"
+        raise RuntimeError(f"provider included {unified_token} and diagnostic-secret-never-log")
 
-    monkeypatch.setattr(social_api, "instagram_request", fail_long_lived_exchange)
+    monkeypatch.setattr(social_api, "meta_request", fail_account_lookup)
     callback = client.get("/api/v1/social/instagram/callback", params={
         "state": state, "code": "authorization-code-never-log",
     }, follow_redirects=False)
     assert callback.status_code == 307 and "meta_error=connection_failed" in callback.headers["location"]
     social_events = "\n".join(record.getMessage() for record in caplog.records if record.name == "app.api.social")
-    assert "stage=long_lived_token_exchange" in social_events
-    assert "provider_http_status=400" in social_events
-    assert "provider_error_type=OAuthException" in social_events
-    assert "provider_error_code=190" in social_events
-    for secret in (state, "authorization-code-never-log", short_token, "diagnostic-secret-never-log", "diagnostic-encryption-never-log"):
+    assert "stage=account_lookup" in social_events
+    for secret in (state, "authorization-code-never-log", unified_token, "diagnostic-secret-never-log", "diagnostic-encryption-never-log"):
         assert secret not in social_events
 
     caplog.clear()
@@ -1301,6 +1313,74 @@ def test_meta_instagram_image_container_publish(monkeypatch):
     assert result.status_code == 200
     assert result.json()["platform_post_id"] == "ig-post-456"
     assert calls == [("POST", "ig-account/media"), ("GET", "container-123"), ("POST", "ig-account/media_publish")]
+
+
+def test_instagram_generated_image_publishes_through_signed_public_jpeg(monkeypatch, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+
+    monkeypatch.setenv("BACKEND_PUBLIC_URL", "https://api.example.test")
+    monkeypatch.setenv("META_APP_ID", "test-app")
+    monkeypatch.setenv("META_APP_SECRET", "test-app-secret")
+    monkeypatch.setenv("META_REDIRECT_URL", "http://localhost:8000/api/v1/social/meta/callback")
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v27.0")
+    monkeypatch.setenv("META_TOKEN_ENCRYPTION_KEY", "test-encryption-key")
+    monkeypatch.setattr(social_api, "GENERATED_IMAGE_DIR", tmp_path)
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Generated Instagram Kitchen"}).json()
+    image_id = "c" * 32
+    png = BytesIO()
+    Image.new("RGBA", (4, 3), (120, 80, 40, 128)).save(png, format="PNG")
+    (tmp_path / f"{image_id}.png").write_bytes(png.getvalue())
+    with TestingSession() as db:
+        owner_id = db.scalar(select(Restaurant.owner_user_id).where(Restaurant.id == restaurant["id"]))
+        db.add(GeneratedImage(id=image_id, restaurant_id=restaurant["id"], owner_user_id=owner_id,
+            file_name=f"{image_id}.png", media_type="image/png", prompt="food", style="minimalist", aspect_ratio="1:1"))
+        db.add(SocialConnection(owner_user_id=owner_id, instagram_token=social_api.encrypt_token("ig-token"),
+            instagram_id="ig-account", instagram_username="ig_kitchen"))
+        db.commit()
+    draft = client.post("/api/v1/social/posts", json={"restaurant_id": restaurant["id"], "platform": "instagram",
+        "caption": "Seasonal dish", "image_url": f"/api/v1/social/images/{image_id}"}).json()
+    client.post(f"/api/v1/social/posts/{draft['id']}/approve")
+    requests = []
+
+    def fake_meta(method, path, *, params=None, data=None, timeout=25):
+        requests.append((method, path, params, data))
+        if path == "ig-account/media":
+            assert data["image_url"].startswith("https://api.example.test/api/v1/social/publish-images/")
+            return {"id": "container-signed"}
+        if path == "container-signed":
+            return {"status_code": "FINISHED"}
+        if path == "ig-account/media_publish":
+            return {"id": "published-signed"}
+        raise AssertionError(f"Unexpected Meta request: {path}")
+
+    monkeypatch.setattr(social_api, "meta_request", fake_meta)
+    result = client.post(f"/api/v1/social/posts/{draft['id']}/publish")
+    assert result.status_code == 200 and result.json()["status"] == "published"
+    published_url = requests[0][3]["image_url"]
+    fetched = client.get(published_url.removeprefix("https://api.example.test"))
+    assert fetched.status_code == 200 and fetched.headers["content-type"] == "image/jpeg"
+    with Image.open(BytesIO(fetched.content)) as converted:
+        assert converted.format == "JPEG" and converted.mode == "RGB"
+    assert client.get(published_url.removeprefix("https://api.example.test").replace("signature=", "signature=bad", 1)).status_code == 404
+
+
+def test_instagram_rejects_non_jpeg_image_with_actionable_error(monkeypatch):
+    monkeypatch.setenv("META_APP_ID", "test-app")
+    monkeypatch.setenv("META_APP_SECRET", "test-app-secret")
+    monkeypatch.setenv("META_REDIRECT_URL", "http://localhost:8000/api/v1/social/meta/callback")
+    monkeypatch.setenv("META_GRAPH_API_VERSION", "v27.0")
+    monkeypatch.setenv("META_TOKEN_ENCRYPTION_KEY", "test-encryption-key")
+    restaurant = client.post("/api/v1/restaurants", json={"name": "PNG Instagram Kitchen"}).json()
+    with TestingSession() as db:
+        owner_id = db.scalar(select(Restaurant.owner_user_id).where(Restaurant.id == restaurant["id"]))
+        db.add(SocialConnection(owner_user_id=owner_id, instagram_token=social_api.encrypt_token("ig-token"), instagram_id="ig-account"))
+        db.commit()
+    draft = client.post("/api/v1/social/posts", json={"restaurant_id": restaurant["id"], "platform": "instagram",
+        "caption": "Seasonal dish", "image_url": "https://cdn.example.test/dish.png"}).json()
+    client.post(f"/api/v1/social/posts/{draft['id']}/approve")
+    response = client.post(f"/api/v1/social/posts/{draft['id']}/publish")
+    assert response.status_code == 502 and "JPEG files only" in response.json()["detail"]
 
 
 def test_campaign_approval_requires_completed_qa_and_is_scoped():

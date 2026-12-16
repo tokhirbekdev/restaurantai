@@ -94,6 +94,8 @@ class SocialConnection(Base):
     instagram_username: Mapped[str] = mapped_column(String(200), default="", nullable=False)
     instagram_token: Mapped[str] = mapped_column(Text, default="", nullable=False)
     instagram_token_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
+    instagram_client_business_id: Mapped[str] = mapped_column(String(100), default="", nullable=False)
+    instagram_system_user_id: Mapped[str] = mapped_column(String(100), default="", nullable=False)
     connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
 class MetaOAuthState(Base):
