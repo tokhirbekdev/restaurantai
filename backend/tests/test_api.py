@@ -1153,6 +1153,27 @@ def test_expired_instagram_token_requires_reconnection(monkeypatch):
     assert client.get("/api/v1/social/connections").json()["instagram_token_expiry_status"] == "expired"
 
 
+def test_scheduled_publisher_logs_safe_diagnostic_for_invalid_schedule(monkeypatch, caplog):
+    restaurant = client.post("/api/v1/restaurants", json={"name": "Scheduler Diagnostic Kitchen"}).json()
+    with TestingSession() as db:
+        owner_id = db.scalar(select(Restaurant.owner_user_id).where(Restaurant.id == restaurant["id"]))
+        post = SocialPost(restaurant_id=restaurant["id"], owner_user_id=owner_id,
+            platform="instagram", caption="private caption", scheduled_at="provider-secret-never-log",
+            status="scheduled")
+        db.add(post)
+        db.commit()
+        post_id = post.id
+
+    monkeypatch.setattr(social_api, "SessionLocal", TestingSession)
+    social_api.publish_due_posts()
+
+    message = "\n".join(record.getMessage() for record in caplog.records if record.name == "app.api.social")
+    assert f"post_id={post_id}" in message
+    assert "exception_type=ValueError" in message
+    assert "provider-secret-never-log" not in message
+    assert "private caption" not in message
+
+
 def test_meta_oauth_state_is_single_use_expiring_and_purpose_bound():
     restaurant = client.post("/api/v1/restaurants", json={"name": "OAuth State Kitchen"}).json()
     with TestingSession() as db:

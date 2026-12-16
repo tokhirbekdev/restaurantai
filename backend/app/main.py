@@ -118,8 +118,10 @@ def _scheduled_publish_loop():
     while not _scheduler_stop.wait(30):
         try:
             publish_due_posts()
-        except Exception:
-            # A failed polling cycle is retried on the next interval; per-post API errors are persisted.
+        except Exception as exc:
+            # A failed polling cycle is retried on the next interval. Do not log
+            # the exception text because provider errors can contain secrets.
+            logger.warning("Scheduled publishing poll failed exception_type=%s", type(exc).__name__)
             continue
 
 @app.on_event("startup")

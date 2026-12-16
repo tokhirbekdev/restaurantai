@@ -1134,5 +1134,11 @@ def publish_due_posts() -> None:
                 scheduled = datetime.fromisoformat(row.scheduled_at.replace("Z", "+00:00"))
                 if scheduled <= now:
                     publish_post(db, row)
-            except Exception:
+            except Exception as exc:
+                # Provider exception text may contain tokens or user content.
+                logger.warning(
+                    "Scheduled publishing attempt failed post_id=%s exception_type=%s",
+                    row.id,
+                    type(exc).__name__,
+                )
                 continue
