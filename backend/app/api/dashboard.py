@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.database import get_db
 from app.auth import get_current_user
@@ -23,7 +23,25 @@ def ai_provider_status(user: User = Depends(get_current_user)):
 @router.get("/summary")
 def dashboard_summary(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     restaurant_ids = accessible_restaurant_ids(db, user, "reports.view")
-    social_connection = db.scalar(select(SocialConnection).where(SocialConnection.owner_user_id == user.id))
+    # Workspace summaries need connection status only. Keep this core route
+    # independent of newer optional SocialConnection columns so an Instagram
+    # schema mismatch cannot prevent restaurants and campaigns from loading.
+    social_connection = db.scalar(
+        select(SocialConnection)
+        .options(load_only(
+            SocialConnection.user_token,
+            SocialConnection.user_token_expires_at,
+            SocialConnection.page_id,
+            SocialConnection.page_name,
+            SocialConnection.page_token,
+            SocialConnection.page_token_expires_at,
+            SocialConnection.instagram_id,
+            SocialConnection.instagram_username,
+            SocialConnection.instagram_token,
+            SocialConnection.instagram_token_expires_at,
+        ))
+        .where(SocialConnection.owner_user_id == user.id)
+    )
     social_status = connection_status(social_connection)
     now = datetime.now(timezone.utc)
     activity_start = now.date() - timedelta(days=29)

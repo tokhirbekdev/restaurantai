@@ -89,6 +89,25 @@ def test_health_and_restaurant_crud():
     assert client.get(f"/api/v1/restaurants/{restaurant_id}").status_code == 404
 
 
+def test_core_workspace_loads_when_optional_instagram_identity_columns_are_absent():
+    # Simulate the existing production schema before migration 0019 without
+    # changing any user or business data used outside this isolated test DB.
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "ALTER TABLE social_connections DROP COLUMN instagram_client_business_id"
+        )
+        connection.exec_driver_sql(
+            "ALTER TABLE social_connections DROP COLUMN instagram_system_user_id"
+        )
+
+    created = client.post("/api/v1/restaurants", json={"name": "Core Workspace Kitchen"})
+    assert created.status_code == 201
+    assert client.get("/api/v1/restaurants").status_code == 200
+    summary = client.get("/api/v1/dashboard/summary")
+    assert summary.status_code == 200, summary.text
+    assert summary.json()["total_restaurants"] == 1
+
+
 def test_social_caption_passes_campaign_style_output_schema(monkeypatch):
     captured = {}
     class CaptionFake:
