@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { API, apiFetch, readApiError, readApiJson } from "@/lib/api";
+import { API, API_HEALTH, apiFetch, readApiError, readApiJson } from "@/lib/api";
 import { AgentManagementPage, EmployeeManagementPage, WorkforceTasksPage } from "./WorkforcePages";
 import PlatformAdminPage from "./PlatformAdminPage";
 import {
@@ -111,7 +111,23 @@ export default function Dashboard() {
   async function loadData() {
     setBusy(true); setError("");
     try {
-      const [r, s] = await Promise.all([apiFetch(`${API}/restaurants`), apiFetch(`${API}/dashboard/summary`)]);
+      const workspaceRequest = async (url: string) => {
+        try {
+          return await apiFetch(url);
+        } catch (reason) {
+          if (!(reason instanceof TypeError)) throw reason;
+          const requestPath = new URL(url, window.location.origin).pathname;
+          let healthMessage = `health check ${API_HEALTH} also failed`;
+          try {
+            const health = await apiFetch(API_HEALTH);
+            healthMessage = health.ok
+              ? `backend health is OK at ${API_HEALTH}; check API routing and CORS for ${requestPath}`
+              : `backend health returned HTTP ${health.status} at ${API_HEALTH}`;
+          } catch { /* Keep the health probe failure in the actionable message. */ }
+          throw new Error(`Workspace request ${requestPath} could not be reached; ${healthMessage}.`);
+        }
+      };
+      const [r, s] = await Promise.all([workspaceRequest(`${API}/restaurants`), workspaceRequest(`${API}/dashboard/summary`)]);
       const failed = [r, s].find((response) => !response.ok);
       if (failed) throw new Error(`The workspace API returned HTTP ${failed.status}.`);
       const restaurantRows = await r.json() as Restaurant[];

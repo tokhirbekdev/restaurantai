@@ -1,6 +1,12 @@
 // Keep browser requests same-origin so the HttpOnly session cookie is sent
 // consistently. next.config.ts proxies this path to the backend.
 export const API = (process.env.NEXT_PUBLIC_API_URL || "/api/v1").replace(/\/+$/, "");
+// The backend health route is at the service root, outside the /api/v1 prefix.
+// Absolute API URLs can probe the service directly; relative URLs use the
+// same-origin Next rewrite configured for /health.
+export const API_HEALTH = /^https?:\/\//i.test(API)
+  ? new URL("/health", API).toString()
+  : "/health";
 
 export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const response = await fetch(input, { ...init, credentials: "include" });

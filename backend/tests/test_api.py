@@ -77,6 +77,7 @@ def clean_db(monkeypatch, request):
 
 def test_health_and_restaurant_crud():
     assert client.get("/health").json()["status"] == "ok"
+    assert client.get("/api/v1").status_code == 404
     payload = {"name": "Milda Kitchen", "restaurant_type": "Modern Latvian", "location": "Riga, Latvia", "preferred_language": "Latvian", "social_links": {"instagram": "https://instagram.com/milda"}, "marketing_goals": ["Grow local awareness"]}
     created = client.post("/api/v1/restaurants", json=payload)
     assert created.status_code == 201
@@ -1700,11 +1701,38 @@ def test_development_origin_allowlist_is_exact_and_production_stays_explicit(mon
     monkeypatch.setenv("FRONTEND_ORIGIN", "https://demo.example")
     monkeypatch.setenv("APP_ENV", "development")
     assert allowed_origins() == {
-        "https://demo.example", "http://localhost:3000", "http://127.0.0.1:3000",
+        "https://demo.example", "https://restaurantai-1nh7.vercel.app",
+        "https://restaurantai-orpin.vercel.app", "http://localhost:3000", "http://127.0.0.1:3000",
     }
 
     monkeypatch.setenv("APP_ENV", "production")
-    assert allowed_origins() == {"https://demo.example"}
+    assert allowed_origins() == {
+        "https://demo.example", "https://restaurantai-1nh7.vercel.app",
+        "https://restaurantai-orpin.vercel.app",
+    }
+
+
+@pytest.mark.parametrize("origin", [
+    "https://restaurantai-1nh7.vercel.app",
+    "https://restaurantai-orpin.vercel.app",
+])
+def test_both_production_frontends_pass_credentialed_cors_and_csrf(origin):
+    health = client.get("/health", headers={"Origin": origin})
+    assert health.status_code == 200 and health.json()["status"] == "ok"
+    assert health.headers["access-control-allow-origin"] == origin
+    assert health.headers["access-control-allow-credentials"] == "true"
+
+    preflight = client.options("/api/v1/restaurants", headers={
+        "Origin": origin,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type,authorization",
+    })
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == origin
+    assert preflight.headers["access-control-allow-credentials"] == "true"
+
+    response = client.post("/api/v1/restaurants", json={"name": "Production Origin Kitchen"}, headers={"Origin": origin})
+    assert response.status_code == 201
 
 def test_auth_legacy_scrypt_hash_is_accepted_then_rehashed(monkeypatch):
     import app.auth as auth_module

@@ -7,6 +7,12 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, Request, status
 
 
+PRODUCTION_FRONTEND_ORIGINS = {
+    "https://restaurantai-1nh7.vercel.app",
+    "https://restaurantai-orpin.vercel.app",
+}
+
+
 class AuthRateLimiter:
     """Small process-local fixed-window limiter; production multi-instance deployments need shared storage."""
 
@@ -53,6 +59,7 @@ def allowed_origins() -> set[str]:
         for origin in os.getenv("FRONTEND_ORIGIN", "http://localhost:3000,http://127.0.0.1:3000").split(",")
         if origin.strip()
     }
+    origins.update(PRODUCTION_FRONTEND_ORIGINS)
     # Local Next.js development may be opened through either loopback hostname.
     # Keep these exact origins out of production, even when FRONTEND_ORIGIN is set.
     if os.getenv("APP_ENV", "development").strip().lower() in {"dev", "development", "local", "test"}:
